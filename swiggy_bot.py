@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swiggy Auto Bot v5 — Private Telegram UI + batch runner."""
+"""Swiggy Auto Bot v5 — Private DM Only Telegram UI + batch runner."""
 from __future__ import annotations
 import asyncio, io, json, logging, os, re, sys, time, warnings, zipfile
 from typing import Any, Dict, List, Optional
@@ -55,7 +55,7 @@ def load_firebase_urls() -> List[str]:
     try:
         with open(FIREBASE_CONF_FILE) as f:
             data = json.load(f)
-        urls = data.get("urls") or ([] if not data.get("url") else [data["url"]])
+        urls = data.get("urls") or ([] if data.get("url") else [data["url"]])
         out = []
         for u in urls:
             if not u: continue
@@ -88,7 +88,7 @@ def add_firebase_url(url: str) -> List[str]:
 def clear_firebase_urls() -> None:
     save_firebase_urls([])
 
-# ─── BOT USERS (PRIVATE ACCESS) ───
+# ─── BOT USERS (PRIVATE DM ACCESS ONLY) ───
 def load_bot_users() -> None:
     global bot_users
     if not os.path.isfile(USERS_FILE): bot_users = {}; return
@@ -110,7 +110,6 @@ def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 def is_approved(uid: int) -> bool:
-    # Strictly private: only ADMIN_IDS allowed
     return is_admin(uid)
 
 def register_user(user) -> Dict:
@@ -433,8 +432,10 @@ def admin_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("◀️ Close", callback_data="adm:close")],
     ])
 
-# ─── HANDLERS ───
+# ─── HANDLERS (PRIVATE DM ONLY) ───
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
     user = update.effective_user
     chat_id = update.effective_chat.id
     if not is_approved(user.id):
@@ -456,6 +457,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global batch_running, batch_task, batch_stop_requested
+    if update.effective_chat.type != "private":
+        return
     chat_id = update.effective_chat.id
     uid = update.effective_user.id if update.effective_user else chat_id
     if not is_approved(uid):
@@ -467,7 +470,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"🛠 *Admin Panel*\n"
             f"Admin ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
-            f"Mode: *Private (Admin Only)*",
+            f"Mode: *Private DM Only*",
             parse_mode="Markdown", reply_markup=admin_keyboard())
         return
     if text == "➕ Add Firebase":
@@ -543,6 +546,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown", reply_markup=main_keyboard(uid)); return
 
 async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        return
     chat_id = update.effective_chat.id
     uid = update.effective_user.id if update.effective_user else chat_id
     if not is_approved(uid):
@@ -642,6 +647,8 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ─── CALLBACKS ───
 async def fb_del_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    if q.message and q.message.chat.type != "private":
+        await q.answer("🚫 Private DM only.", show_alert=True); return
     if not is_approved(q.from_user.id):
         await q.answer("🚫 Access Denied.", show_alert=True); return
     await q.answer()
@@ -656,6 +663,8 @@ async def fb_del_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    if q.message and q.message.chat.type != "private":
+        await q.answer("🚫 Private DM only.", show_alert=True); return
     if not is_approved(q.from_user.id):
         await q.answer("🚫 Access Denied.", show_alert=True); return
     await q.answer()
@@ -693,6 +702,8 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    if q.message and q.message.chat.type != "private":
+        await q.answer("🚫 Private DM only.", show_alert=True); return
     uid = q.from_user.id if q.from_user else 0
     if not is_approved(uid):
         await q.answer("🚫 Access Denied.", show_alert=True); return
@@ -711,7 +722,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             f"🛠 *Admin Panel*\n"
             f"Admin ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
-            f"Mode: *Private (Admin Only)*",
+            f"Mode: *Private DM Only*",
             parse_mode="Markdown", reply_markup=admin_keyboard()); return
 
 # ─── MAIN ───
@@ -728,18 +739,18 @@ def main():
     except Exception: pass
 
     app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("start", start_cmd, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(
-        filters.Regex(
+        filters.ChatType.PRIVATE & filters.Regex(
             r"^(🚀 Run Batch|✍️ Manual|📊 Status|"
             r"➕ Add Firebase|📋 List Firebase|➖ Remove Firebase|"
             r"🌐 Proxies|📤 Withdraw|🚪 Reset|🛠 Admin Panel|🛑 Stop Batch)$"),
         button_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, free_text_handler))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, free_text_handler))
     app.add_handler(CallbackQueryHandler(fb_del_callback, pattern=r"^fb_del"))
     app.add_handler(CallbackQueryHandler(proxy_callback, pattern=r"^px:"))
     app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:"))
-    log.info(f"🌐 v5 private ready · admins={sorted(ADMIN_IDS)} · proxies={len(PROXY_LIST)} · name={SIGNUP_NAME} · sms_wait={int(SMS_WAIT_TIMEOUT)}s")
+    log.info(f"🌐 v5 private DM ready · admins={sorted(ADMIN_IDS)} · proxies={len(PROXY_LIST)} · name={SIGNUP_NAME} · sms_wait={int(SMS_WAIT_TIMEOUT)}s")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
