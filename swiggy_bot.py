@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swiggy Auto Bot v5 — Private DM Only Telegram UI + batch runner."""
+"""Swiggy Auto Bot v5 — Private DM Only Telegram UI + batch runner + TXT converter."""
 from __future__ import annotations
 import asyncio, io, json, logging, os, re, sys, time, warnings, zipfile
 from typing import Any, Dict, List, Optional
@@ -442,6 +442,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 *Access Denied.*\nThis is a private bot.", parse_mode="Markdown")
         return
 
+    context.user_data.clear()
     save_admin_chat(chat_id)
     register_user(user)
     urls = load_firebase_urls()
@@ -466,21 +467,25 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text = (update.message.text or "").strip()
+    # Clear convert mode if another menu button is tapped
+    if text != "📄 Convert to TXT":
+        context.user_data.pop("awaiting_txt_convert", None)
+
+    if text == "📄 Convert to TXT":
+        context.user_data.clear()
+        context.user_data["awaiting_txt_convert"] = True
+        await update.message.reply_text(
+            "📄 *Convert Any File to .TXT*\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            "कोई भी फाइल (JSON, CSV, LOG, PY, HTML आदि) यहाँ भेजें — मैं उसे `.txt` में बदल कर वापस भेज दूँगा।\n\n"
+            "बाहर निकलने के लिए `/cancel` भेजें या कोई दूसरा बटन दबाएँ।",
+            parse_mode="Markdown", reply_markup=main_keyboard(uid))
+        return
     if text == "🛠 Admin Panel":
         await update.message.reply_text(
             f"🛠 *Admin Panel*\n"
             f"Admin ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
             f"Mode: *Private DM Only*",
             parse_mode="Markdown", reply_markup=admin_keyboard())
-        return
-    if text == "📄 Convert to TXT":
-        context.user_data.clear()
-        context.user_data["await_convert_txt"] = True
-        await update.message.reply_text(
-            "📄 *Convert Any File to .TXT*\n\n"
-            "Koi bhi file (`.json`, `.csv`, `.log`, `.zip`, etc.) bhejein, main use `.txt` mein convert karke de dunga.\n"
-            "Band karne ke liye `/cancel` bhejein.",
-            parse_mode="Markdown", reply_markup=main_keyboard(uid))
         return
     if text == "➕ Add Firebase":
         await update.message.reply_text("➕ Send Realtime DB URL(s) — space/newline separated.\nAny format works: `myproject`, `https://x.firebaseio.com`, region URLs, or sref links.", parse_mode="Markdown")
@@ -563,52 +568,42 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 *Access Denied.*", parse_mode="Markdown")
         return
 
+    if not context.user_data.get("awaiting_txt_convert"):
+        await update.message.reply_text(
+            "ℹ️ किसी भी फाइल को `.txt` में बदलने के लिए पहले *📄 Convert to TXT* बटन दबाएँ।",
+            parse_mode="Markdown", reply_markup=main_keyboard(uid))
+        return
+
     doc = update.message.document
     if not doc:
         return
 
     orig_name = doc.file_name or f"file_{int(time.time())}"
-    base_name = os.path.splitext(orig_name)[0] or "converted"
-    out_filename = f"{base_name}.txt"
+    base_name, _ = os.path.splitext(orig_name)
+    txt_filename = f"{base_name}.txt"
 
-    status_msg = await update.message.reply_text(f"⏳ Converting `{orig_name}` to `.txt`...", parse_mode="Markdown")
+    status_msg = await update.message.reply_text(f"⏳ `{orig_name}` को `.txt` में कन्वर्ट किया जा रहा है...", parse_mode="Markdown")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         raw_bytes = await tg_file.download_as_bytearray()
+        try:
+            decoded_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded_text = raw_bytes.decode("latin-1", errors="replace")
 
-        if orig_name.lower().endswith(".zip") and zipfile.is_zipfile(io.BytesIO(raw_bytes)):
-            parts = []
-            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-                for member in zf.namelist():
-                    if member.endswith("/"):
-                        continue
-                    data = zf.read(member)
-                    try:
-                        decoded = data.decode("utf-8")
-                    except UnicodeDecodeError:
-                        decoded = data.decode("latin-1", errors="replace")
-                    parts.append(decoded.strip())
-            final_text = "\n\n".join(p for p in parts if p) + "\n"
-        else:
-            try:
-                final_text = bytes(raw_bytes).decode("utf-8")
-            except UnicodeDecodeError:
-                final_text = bytes(raw_bytes).decode("latin-1", errors="replace")
-
-        bio = io.BytesIO(final_text.encode("utf-8"))
-        bio.seek(0)
-        bio.name = out_filename
+        out_bio = io.BytesIO(decoded_text.encode("utf-8"))
+        out_bio.name = txt_filename
         await update.message.reply_document(
-            document=bio,
-            filename=out_filename,
-            caption=f"✅ Converted: `{out_filename}`",
+            document=out_bio,
+            filename=txt_filename,
+            caption=f"✅ Converted: `{orig_name}` ➔ `{txt_filename}`",
             parse_mode="Markdown",
             reply_markup=main_keyboard(uid)
         )
         await status_msg.delete()
     except Exception as e:
-        log.warning(f"convert to txt error: {e}")
-        await status_msg.edit_text(f"❌ Convert failed: {e}")
+        log.warning(f"txt convert error: {e}")
+        await status_msg.edit_text(f"❌ कन्वर्ट करने में समस्या आई: `{e}`", parse_mode="Markdown")
 
 async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
@@ -620,11 +615,16 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     txt = (update.message.text or "").strip()
-    if context.user_data.get("await_convert_txt"):
+    if context.user_data.get("awaiting_txt_convert"):
         if txt.lower() in ("/cancel", "cancel"):
-            context.user_data.pop("await_convert_txt", None)
-            await update.message.reply_text("Cancelled.", reply_markup=main_keyboard(uid)); return
-        await update.message.reply_text("📄 Koi file bhejein ya `/cancel` likhein.", parse_mode="Markdown"); return
+            context.user_data.pop("awaiting_txt_convert", None)
+            await update.message.reply_text("✅ Convert to TXT मोड बंद कर दिया गया है।", reply_markup=main_keyboard(uid))
+            return
+        await update.message.reply_text(
+            "📎 कृपया कोई **फाइल (Document)** भेजें जिसे आप `.txt` में बदलना चाहते हैं।\n(बंद करने के लिए `/cancel` भेजें)",
+            parse_mode="Markdown")
+        return
+
     if context.user_data.get("awaiting_proxy_add"):
         if txt.lower() in ("/cancel", "cancel"):
             context.user_data.pop("awaiting_proxy_add", None)
@@ -652,18 +652,11 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         qty = int(digits)
         if qty < 1 or qty > stock: await update.message.reply_text(f"Stock {stock}. 1 se {stock} tak bhejo."); return
         context.user_data.pop("await_withdraw", None); files = take_json_files(qty)
-        chunks = []
-        for path in files:
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    content = fh.read().strip()
-                    if content:
-                        chunks.append(content)
-            except Exception as e:
-                log.warning(f"read withdraw {path}: {e}")
-        bio = io.BytesIO(("\n\n".join(chunks) + "\n").encode("utf-8"))
+        bio = io.BytesIO()
+        with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path in files: zf.write(path, arcname=os.path.basename(path))
         bio.seek(0)
-        bio.name = f"{uid}_{qty}.txt"
+        bio.name = f"{uid}_{qty}.zip"
         await update.message.reply_document(document=bio, filename=bio.name,
                                             caption=f"Withdrew {qty}. Left {len(ready_json_files())}."); return
     if context.user_data.get("awaiting_fb_add"):
