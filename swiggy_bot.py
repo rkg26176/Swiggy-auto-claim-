@@ -110,12 +110,37 @@ def is_admin(uid: int) -> bool:
     return uid in ADMIN_IDS
 
 def is_approved(uid: int) -> bool:
-    return is_admin(uid)
+    if is_admin(uid):
+        return True
+    rec = bot_users.get(int(uid)) or {}
+    return bool(rec.get("approved") and not rec.get("banned"))
+
+def grant_bot_access(target_uid: int) -> Dict:
+    uid = int(target_uid)
+    rec = bot_users.get(uid) or {}
+    rec.update({
+        "name": rec.get("name") or f"User_{uid}",
+        "username": rec.get("username") or "",
+        "joined_at": rec.get("joined_at") or time.time(),
+        "approved": True,
+        "banned": False,
+    })
+    bot_users[uid] = rec
+    save_bot_users()
+    return rec
+
+def revoke_bot_access(target_uid: int) -> bool:
+    uid = int(target_uid)
+    if uid in bot_users:
+        bot_users.pop(uid, None)
+        save_bot_users()
+        return True
+    return False
 
 def register_user(user) -> Dict:
     uid = int(user.id)
     rec = bot_users.get(uid) or {}
-    rec.update({"name": (user.full_name or user.first_name or "Admin")[:80],
+    rec.update({"name": (user.full_name or user.first_name or "User")[:80],
                 "username": (user.username or "")[:64],
                 "joined_at": rec.get("joined_at") or time.time(),
                 "approved": True,
@@ -420,7 +445,8 @@ def main_keyboard(uid: int = 0) -> ReplyKeyboardMarkup:
         [KeyboardButton("➖ Remove Firebase"), KeyboardButton("🌐 Proxies")],
         [KeyboardButton("📤 Withdraw"), KeyboardButton("🚪 Reset")],
     ]
-    if uid and is_admin(uid): rows.append([KeyboardButton("🛠 Admin Panel")])
+    if uid and is_admin(uid):
+        rows.append([KeyboardButton("➕ Add Admin"), KeyboardButton("🛠 Admin Panel")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def running_keyboard() -> ReplyKeyboardMarkup:
@@ -428,6 +454,7 @@ def running_keyboard() -> ReplyKeyboardMarkup:
 
 def admin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👥 Manage Access Users", callback_data="adm:users")],
         [InlineKeyboardButton("🔥 Clear ALL Firebase", callback_data="adm:clear_fb")],
         [InlineKeyboardButton("◀️ Close", callback_data="adm:close")],
     ])
@@ -443,7 +470,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     context.user_data.clear()
-    save_admin_chat(chat_id)
+    if is_admin(user.id):
+        save_admin_chat(chat_id)
     register_user(user)
     urls = load_firebase_urls()
     fb_line = "\n".join(f"• `{_short(u)}`" for u in urls) if urls else "• _none_"
@@ -470,6 +498,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Clear convert mode if another menu button is tapped
     if text != "📄 Convert to TXT":
         context.user_data.pop("awaiting_txt_convert", None)
+    if text != "➕ Add Admin":
+        context.user_data.pop("awaiting_add_admin", None)
 
     if text == "📄 Convert to TXT":
         context.user_data.clear()
@@ -480,10 +510,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "बाहर निकलने के लिए `/cancel` भेजें या कोई दूसरा बटन दबाएँ।",
             parse_mode="Markdown", reply_markup=main_keyboard(uid))
         return
+    if text == "➕ Add Admin":
+        if not is_admin(uid):
+            await update.message.reply_text("🚫 *Access Denied.*", parse_mode="Markdown")
+            return
+        context.user_data.clear()
+        context.user_data["awaiting_add_admin"] = True
+        await update.message.reply_text(
+            "👤 *Add Admin (Bot Access)*\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            "जिस यूज़र को बॉट का एक्सेस देना है, उसकी **Telegram User ID** (सिर्फ़ नंबर, जैसे: `123456789`) यहाँ भेजें।\n\n"
+            "रद्द करने के लिए `/cancel` भेजें।",
+            parse_mode="Markdown", reply_markup=main_keyboard(uid))
+        return
     if text == "🛠 Admin Panel":
+        if not is_admin(uid):
+            await update.message.reply_text("🚫 *Access Denied.*", parse_mode="Markdown")
+            return
+        extra_users = [u for u in bot_users if u not in ADMIN_IDS and is_approved(u)]
         await update.message.reply_text(
             f"🛠 *Admin Panel*\n"
-            f"Admin ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
+            f"Owner ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
+            f"Added Users: *{len(extra_users)}*\n"
             f"Mode: *Private DM Only*",
             parse_mode="Markdown", reply_markup=admin_keyboard())
         return
@@ -615,6 +662,36 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     txt = (update.message.text or "").strip()
+    if context.user_data.get("awaiting_add_admin"):
+        if not is_admin(uid):
+            context.user_data.pop("awaiting_add_admin", None)
+            await update.message.reply_text("🚫 *Access Denied.*", parse_mode="Markdown")
+            return
+        if txt.lower() in ("/cancel", "cancel"):
+            context.user_data.pop("awaiting_add_admin", None)
+            await update.message.reply_text("❌ रद्द कर दिया गया।", reply_markup=main_keyboard(uid))
+            return
+        clean_id = re.sub(r"\D", "", txt)
+        if not clean_id or len(clean_id) < 5:
+            await update.message.reply_text(
+                "❌ कृपया सही **Telegram User ID** (सिर्फ़ नंबर, जैसे: `123456789`) भेजें या `/cancel` करें:",
+                parse_mode="Markdown")
+            return
+        target_uid = int(clean_id)
+        context.user_data.pop("awaiting_add_admin", None)
+        if is_admin(target_uid):
+            await update.message.reply_text(
+                f"ℹ️ `{target_uid}` पहले से ही मेन Owner Admin है।",
+                parse_mode="Markdown", reply_markup=main_keyboard(uid))
+            return
+        grant_bot_access(target_uid)
+        await update.message.reply_text(
+            f"✅ *एक्सेस दे दिया गया!*\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 User ID: `{target_uid}`\n"
+            f"अब यह यूज़र आपके बॉट को इस्तेमाल कर सकता है।",
+            parse_mode="Markdown", reply_markup=main_keyboard(uid))
+        return
+
     if context.user_data.get("awaiting_txt_convert"):
         if txt.lower() in ("/cancel", "cancel"):
             context.user_data.pop("awaiting_txt_convert", None)
@@ -775,11 +852,37 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if q.message and q.message.chat.type != "private":
         await q.answer("🚫 Private DM only.", show_alert=True); return
     uid = q.from_user.id if q.from_user else 0
-    if not is_approved(uid):
+    if not is_admin(uid):
         await q.answer("🚫 Access Denied.", show_alert=True); return
     await q.answer()
     data = q.data or ""
     if data == "adm:close": await q.edit_message_text("Closed."); return
+    if data == "adm:users":
+        extra_users = [(u, rec) for u, rec in sorted(bot_users.items()) if u not in ADMIN_IDS and is_approved(u)]
+        if not extra_users:
+            await q.edit_message_text(
+                "👥 *Added Users:* 0\n\nअभी कोई अतिरिक्त यूज़र नहीं जोड़ा गया है। जोड़ने के लिए *➕ Add Admin* बटन दबाएँ।",
+                parse_mode="Markdown", reply_markup=admin_keyboard())
+            return
+        rows = []
+        for u, rec in extra_users[:20]:
+            label = f"❌ {rec.get('name', 'User')} ({u})"
+            rows.append([InlineKeyboardButton(label, callback_data=f"adm:del_u:{u}")])
+        rows.append([InlineKeyboardButton("◀️ Back", callback_data="adm:panel")])
+        await q.edit_message_text(
+            f"👥 *Added Users ({len(extra_users)}):*\nजिसका एक्सेस हटाना हो उस पर क्लिक करें:",
+            parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if data.startswith("adm:del_u:"):
+        try:
+            target_uid = int(data.split(":")[2])
+        except ValueError:
+            return
+        revoke_bot_access(target_uid)
+        await q.edit_message_text(
+            f"🗑 User `{target_uid}` का एक्सेस हटा दिया गया है।",
+            parse_mode="Markdown", reply_markup=admin_keyboard())
+        return
     if data == "adm:clear_fb":
         await q.edit_message_text("⚠️ *Clear ALL Firebase URLs?*", parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([[
@@ -789,9 +892,11 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         clear_firebase_urls()
         await q.edit_message_text("🔥 *All Firebase URLs cleared.*", parse_mode="Markdown", reply_markup=admin_keyboard()); return
     if data == "adm:panel":
+        extra_users = [u for u in bot_users if u not in ADMIN_IDS and is_approved(u)]
         await q.edit_message_text(
             f"🛠 *Admin Panel*\n"
-            f"Admin ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
+            f"Owner ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
+            f"Added Users: *{len(extra_users)}*\n"
             f"Mode: *Private DM Only*",
             parse_mode="Markdown", reply_markup=admin_keyboard()); return
 
@@ -814,7 +919,7 @@ def main():
         filters.ChatType.PRIVATE & filters.Regex(
             r"^(🚀 Run Batch|✍️ Manual|📄 Convert to TXT|📊 Status|"
             r"➕ Add Firebase|📋 List Firebase|➖ Remove Firebase|"
-            r"🌐 Proxies|📤 Withdraw|🚪 Reset|🛠 Admin Panel|🛑 Stop Batch)$"),
+            r"🌐 Proxies|📤 Withdraw|🚪 Reset|➕ Add Admin|🛠 Admin Panel|🛑 Stop Batch)$"),
         button_handler))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, document_handler))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, free_text_handler))
