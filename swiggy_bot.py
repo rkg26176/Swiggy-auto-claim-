@@ -272,6 +272,41 @@ def add_firebase_url(uid: int, url: str) -> List[str]:
 def clear_firebase_urls(uid: int) -> None:
     save_firebase_urls(uid, [])
 
+def _extract_firebase_candidates_from_text(raw_text: str) -> List[str]:
+    candidates: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(val: str):
+        s = str(val or "").strip().strip('\'"`<>()[]{},;')
+        if not s or s in seen:
+            return
+        seen.add(s)
+        candidates.append(s)
+
+    for pl in _collect_panels_from_text(raw_text or ""):
+        _add(pl)
+
+    for m in re.findall(
+        r"https?://[A-Za-z0-9._-]+(?:\.[A-Za-z0-9._-]+)+(?:/[^\s\"'<>)}\]]*)?",
+        raw_text or "",
+        flags=re.IGNORECASE,
+    ):
+        _add(m)
+
+    for m in re.findall(
+        r"\b[A-Za-z0-9_-]+\.(?:firebaseio\.com|firebasedatabase\.app|firebaseio)\b(?:/[^\s\"'<>)}\]]*)?",
+        raw_text or "",
+        flags=re.IGNORECASE,
+    ):
+        _add(m)
+
+    if not candidates:
+        for tok in re.split(r"[\s,;\r\n]+", raw_text or ""):
+            if tok.strip():
+                _add(tok.strip())
+
+    return candidates
+
 # ─── BOT USERS (PRIVATE DM ACCESS ONLY) ───
 def load_bot_users() -> None:
     global bot_users
@@ -722,7 +757,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown", reply_markup=admin_keyboard())
         return
     if text == "➕ Add Firebase":
-        await update.message.reply_text("➕ Send Realtime DB URL(s) — space/newline separated.\nAny format works: `myproject`, `https://x.firebaseio.com`, region URLs, or sref links.", parse_mode="Markdown")
+        await update.message.reply_text("➕ Send Realtime DB URL(s) or a file containing URLs — space/newline separated.\nAny format works: `myproject`, `https://x.firebaseio.com`, region URLs, or sref links.", parse_mode="Markdown")
         context.user_data["awaiting_fb_add"] = True; return
     if text == "📋 List Firebase":
         urls = load_firebase_urls(uid)
@@ -732,8 +767,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "➖ Remove Firebase":
         urls = load_firebase_urls(uid)
         if not urls: await update.message.reply_text("❌ Nothing to remove."); return
-        rows = [[InlineKeyboardButton(f"❌ {_short(u)}", callback_data=f"fb_del:{i}")] for i, u in enumerate(urls)]
-        rows.append([InlineKeyboardButton("🗑 Remove ALL", callback_data="fb_del_all")])
+        rows = [[InlineKeyboardButton(f"❌ {_short(u)}", callback_data=f"fb_del:{i}")] for i, u in enumerate(urls[:30])]
+        rows.append([InlineKeyboardButton(f"🗑 Remove ALL ({len(urls)})", callback_data="fb_del_all")])
         await update.message.reply_text("Pick to remove:", reply_markup=InlineKeyboardMarkup(rows)); return
     if text == "🌐 Proxies":
         plist = u_proxy_list(uid)
@@ -806,6 +841,49 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id if update.effective_user else chat_id
     if not is_approved(uid):
         await update.message.reply_text("🚫 *Access Denied.*", parse_mode="Markdown")
+        return
+
+    if context.user_data.get("awaiting_fb_add"):
+        doc = update.message.document
+        if not doc:
+            return
+        context.user_data["awaiting_fb_add"] = False
+        orig_name = doc.file_name or "file.txt"
+        status_msg = await update.message.reply_text(f"⏳ `{orig_name}` से Firebase लिंक निकाले जा रहे हैं...", parse_mode="Markdown")
+        try:
+            tg_file = await context.bot.get_file(doc.file_id)
+            raw_bytes = await tg_file.download_as_bytearray()
+            try:
+                decoded_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded_text = raw_bytes.decode("latin-1", errors="replace")
+
+            added, errors = [], []
+            for c in _extract_firebase_candidates_from_text(decoded_text):
+                try:
+                    norm = _normalize_fb_url(c)
+                    add_firebase_url(uid, norm)
+                    if norm not in added:
+                        added.append(norm)
+                except Exception as e:
+                    errors.append(f"{c}: {e}")
+
+            total_urls = load_firebase_urls(uid)
+            out_lines = [f"📄 *File:* `{orig_name}`"]
+            if added:
+                out_lines.append(f"✅ *Added ({len(added)}):*")
+                out_lines += [f"• `{_short(u)}`" for u in added[:30]]
+                if len(added) > 30:
+                    out_lines.append(f"… +{len(added) - 30} more")
+            if errors:
+                out_lines.append(f"\n❌ *Skipped ({len(errors)}):*")
+                out_lines += [f"• {e}" for e in errors[:15]]
+            out_lines.append(f"\n🔥 Total saved: *{len(total_urls)}*")
+            await status_msg.delete()
+            await _send_long_msg(update.message, "\n".join(out_lines), reply_markup=main_keyboard(uid))
+        except Exception as e:
+            log.warning(f"fb file extract error: {e}")
+            await status_msg.edit_text(f"❌ फ़ाइल पढ़ने में समस्या आई: `{e}`", parse_mode="Markdown")
         return
 
     if not context.user_data.get("awaiting_txt_convert"):
@@ -932,16 +1010,14 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get("awaiting_fb_add"):
         context.user_data["awaiting_fb_add"] = False
         added, errors = [], []
-        for pl in _collect_panels_from_text(txt):
-            try: add_firebase_url(uid, pl); added.append(_normalize_fb_url(pl))
-            except Exception: pass
-        if not added:
-            for c in re.split(r"[\s,]+", txt):
-                c = c.strip()
-                if not c: continue
-                try:
-                    url = _normalize_fb_url(c); add_firebase_url(uid, url); added.append(url)
-                except ValueError as e: errors.append(f"{c}: {e}")
+        for c in _extract_firebase_candidates_from_text(txt):
+            try:
+                norm = _normalize_fb_url(c)
+                add_firebase_url(uid, norm)
+                if norm not in added:
+                    added.append(norm)
+            except Exception as e:
+                errors.append(f"{c}: {e}")
         msg = []
         if added:
             msg.append("✅ *Added:*"); msg += [f"• `{_short(u)}`" for u in added]
