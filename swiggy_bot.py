@@ -2,6 +2,7 @@
 """Swiggy Auto Bot v5 — Private DM Only Telegram UI + Per-User Isolated Storage + Batch Runner + TXT Converter."""
 from __future__ import annotations
 import asyncio, io, json, logging, os, re, shutil, sys, time, warnings, zipfile
+from collections import Counter
 from typing import Any, Dict, List, Optional, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -14,7 +15,7 @@ from telegram.ext import (Application, CommandHandler, MessageHandler,
 from core.helpers import (
     ADMIN_IDS, SIGNUP_NAME, SEND_CONCURRENCY, SMS_WAIT_TIMEOUT, PROGRESS_EDIT_EVERY,
     FIREBASE_CONF_FILE, ADMIN_CHAT_FILE, USERS_FILE,
-    _proxy_ctx, _normalize_proxy,
+    _proxy_ctx, _proxy_pool_ctx, _normalize_proxy,
     _clean_phone, _short, _normalize_fb_url, canonical_session, session_json_text,
     _collect_panels_from_text, fetch_clients, fetch_phone_from_messages, fetch_otp_from_firebase,
     request_otp, verify_otp, request_delete_otp, confirm_delete, signup_account, _ensure_token,
@@ -432,6 +433,7 @@ class Progress:
 # ─── CHECK → DELETE (PER USER) ───
 async def check_and_delete_one(uid: int, fb_url: str, client_id: str, phone: str, panel_idx: int) -> Dict:
     prefix = f"[U{uid}|P{panel_idx}] {phone}"
+    _proxy_pool_ctx.set(u_proxy_list(uid))
     _proxy_ctx.set(u_sticky_proxy(uid, phone) or "")
     result = {"mobile": phone, "status": "fail", "reason": "", "deleted": False, "session": None}
     if phone in u_load_stale(uid):
@@ -488,21 +490,28 @@ async def check_and_delete_one(uid: int, fb_url: str, client_id: str, phone: str
 # ─── SIGNUP (PER USER) ───
 async def signup_one(uid: int, fb_url: str, client_id: str, phone: str, panel_idx: int, was_deleted: bool = False) -> Dict:
     prefix = f"[U{uid}|S{panel_idx}] {phone}"
+    _proxy_pool_ctx.set(u_proxy_list(uid))
     _proxy_ctx.set(u_sticky_proxy(uid, phone) or "")
     result = {"mobile": phone, "status": "fail", "reason": "", "session": None}
+    if was_deleted:
+        await asyncio.sleep(3.0)
     try: sdata = await request_otp(phone)
     except Exception as exc: sdata = {"ok": False, "msg": str(exc)[:80]}
     if not sdata.get("ok"):
-        result["reason"] = f"send_fail: {sdata.get('msg')}"; log.info(f"{prefix} send fail"); return result
+        await asyncio.sleep(3.0)
+        try: sdata = await request_otp(phone)
+        except Exception as exc: sdata = {"ok": False, "msg": str(exc)[:80]}
+    if not sdata.get("ok"):
+        result["reason"] = f"signup_send_fail: {sdata.get('msg')}"; log.info(f"{prefix} send fail: {sdata.get('msg')}"); return result
     log.info(f"{prefix} signup OTP sent, waiting Firebase...")
     trigger_ms = int(time.time() * 1000)
     otp = await fetch_otp_from_firebase(fb_url, client_id, trigger_ms, SMS_WAIT_TIMEOUT, set())
     if not otp:
-        result["reason"] = "no_otp"; log.info(f"{prefix} no OTP"); return result
+        result["reason"] = "signup_no_otp"; log.info(f"{prefix} no OTP"); return result
     log.info(f"{prefix} OTP: {otp}")
     v = await verify_otp(sdata, otp, name=SIGNUP_NAME)
     if not v.get("ok") or not (v.get("session") or {}).get("token"):
-        result["reason"] = f"verify_fail: {v.get('msg')}"; log.info(f"{prefix} verify fail"); return result
+        result["reason"] = f"signup_verify_fail: {v.get('msg')}"; log.info(f"{prefix} verify fail"); return result
     session = v["session"]; session["_fb"] = fb_url
     log.info(f"{prefix} verified uid={session.get('customerId')}")
     log.info(f"{prefix} signup name='{SIGNUP_NAME}'")
@@ -519,7 +528,7 @@ async def signup_one(uid: int, fb_url: str, client_id: str, phone: str, panel_id
                     log.info(f"{prefix} force delete OK — retry signup")
                     s = await signup_account(phone, SIGNUP_NAME, session)
     if not s.get("ok"):
-        result["reason"] = str(s.get("msg"))[:120]
+        result["reason"] = f"signup_api_fail: {str(s.get('msg'))[:100]}"
         log.info(f"{prefix} signup fail: {result['reason']}")
         if session.get("token"):
             _ensure_token(session); result["status"] = "partial"; result["session"] = session
@@ -544,7 +553,11 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
     counts = {"checked": 0, "deleted": 0, "signed_up": 0, "failed": 0, "stale": 0}
     clients = await fetch_clients(fb_url)
     if not clients:
-        log.info(f"[U{uid}|panel {panel_idx}] no online devices"); return counts
+        log.info(f"[U{uid}|panel {panel_idx}] no online devices")
+        await _send_long_bot(bot, chat_id,
+            f"📊 Panel {panel_idx}/{total_panels} (`{_short(fb_url)}`)\n"
+            f"   Status: 0 online devices found")
+        return counts
     devs: List[Dict] = []
     for c in clients:
         phone = c.get("phone")
@@ -552,7 +565,11 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
         clean = _clean_phone(phone) if phone else None
         if clean: devs.append({"client_id": c["id"], "phone": clean, "fb_url": fb_url})
     if not devs:
-        log.info(f"[U{uid}|panel {panel_idx}] no valid phones"); return counts
+        log.info(f"[U{uid}|panel {panel_idx}] no valid phones")
+        await _send_long_bot(bot, chat_id,
+            f"📊 Panel {panel_idx}/{total_panels} (`{_short(fb_url)}`)\n"
+            f"   Status: {len(clients)} online device(s), 0 valid phone numbers")
+        return counts
     sem = asyncio.Semaphore(max(1, SEND_CONCURRENCY))
     async def _check(dev):
         async with sem:
@@ -561,16 +578,23 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
                 return {"mobile": dev["phone"], "status": "fail", "reason": f"exc:{str(exc)[:60]}", "deleted": False, "session": None}
     check_results = await asyncio.gather(*(_check(d) for d in devs))
     survivors = []
+    fail_reasons: Counter = Counter()
     for r in check_results:
         counts["checked"] += 1
         if r.get("reason") == "stale_blacklist": counts["stale"] += 1
         if r.get("status") == "success":
             if r.get("deleted"): counts["deleted"] += 1
             survivors.append(r)
-        else: counts["failed"] += 1
+        else:
+            counts["failed"] += 1
+            fail_reasons[r.get("reason") or "unknown"] += 1
+    reason_summary = ""
+    if fail_reasons:
+        top_r = ", ".join(f"{k} ({v})" for k, v in fail_reasons.most_common(3))
+        reason_summary = f"\n   Reason : {top_r}"
     await _send_long_bot(bot, chat_id,
         f"📊 Panel {panel_idx}/{total_panels} check completed\n"
-        f"   Checked: {counts['checked']} | Deleted: {counts['deleted']} | Failed: {counts['failed']}")
+        f"   Checked: {counts['checked']} | Deleted: {counts['deleted']} | Failed: {counts['failed']}{reason_summary}")
     if not survivors: return counts
     async def _signup(r):
         async with sem:
@@ -581,6 +605,7 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
                 return {"mobile": r["mobile"], "status": "fail", "reason": f"exc:{str(exc)[:60]}", "session": None}
     signup_results = await asyncio.gather(*(_signup(r) for r in survivors))
     usess = user_active_sessions.setdefault(uid, {})
+    signup_fails: Counter = Counter()
     for sr in signup_results:
         if sr.get("status") in ("success", "partial"):
             counts["signed_up"] += 1
@@ -592,7 +617,14 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
                 txt = session_json_text(canon)
                 try: await _push_json(bot, uid, chat_id, canon["mobile"], txt)
                 except Exception: pass
-        else: counts["failed"] += 1
+        else:
+            counts["failed"] += 1
+            signup_fails[sr.get("reason") or "signup_fail"] += 1
+    if signup_fails:
+        top_s = ", ".join(f"{k} ({v})" for k, v in signup_fails.most_common(3))
+        await _send_long_bot(bot, chat_id,
+            f"⚠️ Panel {panel_idx}/{total_panels} signup issue\n"
+            f"   Reason : {top_s}")
     return counts
 
 # ─── BATCH RUNNER (PER USER) ───
@@ -1025,6 +1057,7 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             phone = _clean_phone(txt)
             if not phone:
                 await update.message.reply_text("❌ **Invalid Number!** Please enter a valid 10-digit mobile number:", parse_mode="Markdown"); return
+            _proxy_pool_ctx.set(u_proxy_list(uid))
             _proxy_ctx.set(u_sticky_proxy(uid, phone) or "")
             status_msg = await update.message.reply_text(f"⏳ Requesting OTP for `{phone}`...", parse_mode="Markdown")
             res = await request_otp(phone)
@@ -1039,6 +1072,7 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not (4 <= len(otp) <= 8):
                 await update.message.reply_text("❌ Please enter a valid OTP."); return
             pending = manual.get("pending") or {}; phone = manual.get("phone") or ""
+            _proxy_pool_ctx.set(u_proxy_list(uid))
             _proxy_ctx.set(u_sticky_proxy(uid, phone) or "")
             status_msg = await update.message.reply_text("⏳ Verifying OTP with Swiggy server...")
             res = await verify_otp(pending, otp, name=SIGNUP_NAME)
