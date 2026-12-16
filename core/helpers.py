@@ -35,6 +35,7 @@ STALE_NUMBERS: set = set()
 active_sessions: Dict[str, Dict] = {}
 _proxy_i = 0
 _proxy_ctx = contextvars.ContextVar("swiggy_proxy", default="")
+_proxy_pool_ctx = contextvars.ContextVar("swiggy_proxy_pool", default=None)
 _jar_ctx = contextvars.ContextVar("swiggy_jar", default=None)
 PROFILE_BASE_URL = "https://profile.swiggy.com"
 DEVICE_POOL = [
@@ -359,7 +360,6 @@ def session_json_text(session: Dict) -> str:
 
 # ─── PROXY ───
 def _split_proxy_auth(proxy_url: Optional[str]) -> Tuple[Optional[str], Optional[aiohttp.BasicAuth]]:
-    """Extracts BasicAuth cleanly so aiohttp never fails with 407 on embedded user:pass."""
     if not proxy_url:
         return None, None
     raw = proxy_url.strip()
@@ -395,12 +395,20 @@ def _sticky_proxy(phone: str) -> Optional[str]:
     base_user = user.split(";sessid.")[0]
     return f"{scheme}{base_user};sessid.{sid}{colon}{pw}@{host_only}:{port}"
 
-def _next_proxy() -> Optional[str]:
+def _next_proxy(attempt: int = 0) -> Optional[str]:
     global _proxy_i
+    pool = _proxy_pool_ctx.get() or PROXY_LIST
     pinned = _proxy_ctx.get()
-    if pinned: return pinned
-    if not PROXY_LIST: return None
-    p = PROXY_LIST[_proxy_i % len(PROXY_LIST)]; _proxy_i += 1
+    if pinned and attempt == 0:
+        return pinned
+    if not pool:
+        return pinned or None
+    if pinned and len(pool) > 1:
+        others = [p for p in pool if p != pinned]
+        p = others[(_proxy_i + attempt) % len(others)]
+    else:
+        p = pool[_proxy_i % len(pool)]
+    _proxy_i += 1
     if p.startswith("https://"): p = "http://" + p[len("https://"):]
     return p
 
@@ -470,10 +478,11 @@ def mask_proxy(p: str) -> str:
 # ─── HTTP ───
 async def _http_json(method, url, *, headers=None, params=None, json_body=None, timeout=20, use_proxy=True) -> Tuple[int, Dict]:
     last_status, last_data = 0, {}
-    attempts = 2 if _proxy_ctx.get() else (max(3, min(5, len(PROXY_LIST) or 1)) if use_proxy and PROXY_LIST else 2)
-    bypass_proxy = False
+    pool = _proxy_pool_ctx.get() or PROXY_LIST
+    has_proxies = bool(use_proxy and (pool or _proxy_ctx.get()))
+    attempts = max(3, min(5, len(pool) + 1)) if has_proxies else 2
     for attempt in range(attempts):
-        raw_proxy = None if bypass_proxy else (_next_proxy() if use_proxy else None)
+        raw_proxy = _next_proxy(attempt) if has_proxies else None
         proxy_url, proxy_auth = _split_proxy_auth(raw_proxy)
         try:
             jar = _jar_ctx.get()
@@ -496,28 +505,24 @@ async def _http_json(method, url, *, headers=None, params=None, json_body=None, 
                     if ht: data["_hdr_token"] = ht
                     if resp.headers.get("tid") or resp.headers.get("Tid"): data["_hdr_tid"] = resp.headers.get("tid") or resp.headers.get("Tid")
                     if resp.headers.get("sid") or resp.headers.get("Sid"): data["_hdr_sid"] = resp.headers.get("sid") or resp.headers.get("Sid")
-                    if resp.status == 407 and attempt + 1 < attempts:
-                        log.warning(f"Proxy 407 on {mask_proxy(raw_proxy or '')} — retrying without failed proxy")
-                        bypass_proxy = True
-                        await asyncio.sleep(0.3); continue
-                    if resp.status in (403, 429, 502, 503, 520, 521, 522, 524) and attempt + 1 < attempts and not _proxy_ctx.get():
-                        await asyncio.sleep(0.6 + 0.3 * attempt); continue
+                    if resp.status in (403, 407, 429, 502, 503, 520, 521, 522, 524) and attempt + 1 < attempts:
+                        last_status, last_data = resp.status, data
+                        await asyncio.sleep(0.5 + 0.3 * attempt); continue
                     return resp.status, data
         except Exception as e:
             err_str = str(e)
             log.debug(f"http {method} {url} proxy={proxy_url}: {type(e).__name__}: {err_str}")
             last_status, last_data = 0, {"error": err_str}
-            if "407" in err_str or "Proxy Authentication Required" in err_str:
-                bypass_proxy = True
             await asyncio.sleep(0.4 + 0.2 * attempt)
     return last_status, last_data
 
 async def _http_raw(method, url, *, headers=None, params=None, json_body=None, timeout=30, use_proxy=True) -> Tuple[int, Any]:
     last_status, last_data = 0, None
-    attempts = max(3, min(6, len(PROXY_LIST) or 1)) if use_proxy and PROXY_LIST else 2
-    bypass_proxy = False
+    pool = _proxy_pool_ctx.get() or PROXY_LIST
+    has_proxies = bool(use_proxy and (pool or _proxy_ctx.get()))
+    attempts = max(3, min(6, len(pool) + 1)) if has_proxies else 2
     for attempt in range(attempts):
-        raw_proxy = None if bypass_proxy else (_next_proxy() if use_proxy else None)
+        raw_proxy = _next_proxy(attempt) if has_proxies else None
         proxy_url, proxy_auth = _split_proxy_auth(raw_proxy)
         try:
             async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True), connector=aiohttp.TCPConnector(ssl=False, limit=20), trust_env=False) as http:
@@ -531,17 +536,11 @@ async def _http_raw(method, url, *, headers=None, params=None, json_body=None, t
                     raw = await resp.read()
                     try: data = json.loads(raw.decode("utf-8", errors="ignore")) if raw else None
                     except Exception: data = None
-                    if resp.status == 407 and attempt + 1 < attempts:
-                        bypass_proxy = True
-                        await asyncio.sleep(0.3); continue
-                    if resp.status in (403, 429, 502, 503) and attempt + 1 < attempts:
+                    if resp.status in (403, 407, 429, 502, 503) and attempt + 1 < attempts:
                         await asyncio.sleep(0.5); continue
                     return resp.status, data
         except Exception as e:
-            err_str = str(e)
-            log.debug(f"http_raw {method} {url}: {err_str}")
-            if "407" in err_str or "Proxy Authentication Required" in err_str:
-                bypass_proxy = True
+            log.debug(f"http_raw {method} {url}: {e}")
             await asyncio.sleep(0.3)
     return last_status, last_data
 
@@ -555,8 +554,7 @@ async def detect_db_structure(fb_url: str, auth_key: str = "") -> Dict[str, str]
         params["auth"] = auth_key
     status, shallow_data = await _http_raw("GET", f"{base}/.json", params=params, timeout=10, use_proxy=False)
     if status != 200 or not isinstance(shallow_data, dict):
-        fallback = {"root": "clients", "msg": "messages/{id}"}
-        return fallback
+        return {"root": "clients", "msg": "messages/{id}"}
     for key in PRIORITY_KEYS:
         if key in shallow_data:
             map_key = "All_User/commands" if key == "All_User" else key
