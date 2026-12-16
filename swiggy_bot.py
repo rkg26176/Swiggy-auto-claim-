@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Swiggy Auto Bot v5 — Private DM Only Telegram UI + Per-User Isolated Storage + Batch Runner + TXT Converter."""
 from __future__ import annotations
-Import asyncio, io, json, logging, os, re, shutil, sys, time, warnings, zipfile
+import asyncio, io, json, logging, os, re, shutil, sys, time, warnings, zipfile
 from typing import Any, Dict, List, Optional, Set
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
