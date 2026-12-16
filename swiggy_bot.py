@@ -14,7 +14,7 @@ from telegram.ext import (Application, CommandHandler, MessageHandler,
 from core.helpers import (
     ADMIN_IDS, SIGNUP_NAME, SEND_CONCURRENCY, SMS_WAIT_TIMEOUT, PROGRESS_EDIT_EVERY,
     FIREBASE_CONF_FILE, ADMIN_CHAT_FILE, USERS_FILE,
-    _proxy_ctx,
+    _proxy_ctx, _normalize_proxy,
     _clean_phone, _short, _normalize_fb_url, canonical_session, session_json_text,
     _collect_panels_from_text, fetch_clients, fetch_phone_from_messages, fetch_otp_from_firebase,
     request_otp, verify_otp, request_delete_otp, confirm_delete, signup_account, _ensure_token,
@@ -176,17 +176,7 @@ def u_wipe_store(uid: int) -> Dict[str, int]:
 
 # ─── PER-USER PROXIES ───
 def _normalize_proxy_line(raw: str) -> Optional[str]:
-    s = raw.strip()
-    if not s:
-        return None
-    if "://" in s:
-        return s
-    parts = s.split(":")
-    if len(parts) == 2 and parts[1].isdigit():
-        return f"http://{parts[0]}:{parts[1]}"
-    if len(parts) == 4 and parts[1].isdigit():
-        return f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
-    return None
+    return _normalize_proxy(raw)
 
 def u_proxy_list(uid: int) -> List[str]:
     path = _uid_proxy_file(uid)
@@ -558,7 +548,7 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
     devs: List[Dict] = []
     for c in clients:
         phone = c.get("phone")
-        if not phone or phone == "-": phone = await fetch_phone_from_messages(fb_url, c["id"])
+        if not phone or phone in ("-", "—"): phone = await fetch_phone_from_messages(fb_url, c["id"])
         clean = _clean_phone(phone) if phone else None
         if clean: devs.append({"client_id": c["id"], "phone": clean, "fb_url": fb_url})
     if not devs:
@@ -579,8 +569,8 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
             survivors.append(r)
         else: counts["failed"] += 1
     await _send_long_bot(bot, chat_id,
-        f"📊 Panel {panel_idx}/{total_panels} check done\n"
-        f"   checked: {counts['checked']} | deleted: {counts['deleted']} | fail: {counts['failed']}")
+        f"📊 Panel {panel_idx}/{total_panels} check completed\n"
+        f"   Checked: {counts['checked']} | Deleted: {counts['deleted']} | Failed: {counts['failed']}")
     if not survivors: return counts
     async def _signup(r):
         async with sem:
@@ -618,25 +608,25 @@ async def run_batch(app: Application, uid: int, chat_id: int):
     try:
         fb_urls = load_firebase_urls(uid)
         if not fb_urls:
-            await say("❌ No Firebase set. Tap ➕ Add Firebase.", reply_markup=main_keyboard(uid)); return
+            await say("❌ No Firebase URLs configured. Tap ➕ Add Firebase.", reply_markup=main_keyboard(uid)); return
         progress = Progress(app.bot, chat_id)
-        await progress.start("🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n🔄 Starting…")
+        await progress.start("🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n🔄 Initializing…")
         for i, fb_url in enumerate(fb_urls, 1):
             if user_batch_stop.get(uid): break
             await progress.update(
                 f"🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n"
                 f"📱 Panel {i}/{len(fb_urls)}\n"
-                f"   checked: {snap['checked']}\n"
-                f"   deleted: {snap['deleted']}\n"
-                f"   signed_up: {snap['signed_up']}\n"
-                f"   failed: {snap['failed']}\n"
-                f"   stale: {snap['stale']}", force=True)
+                f"   Checked  : {snap['checked']}\n"
+                f"   Deleted  : {snap['deleted']}\n"
+                f"   Signed up: {snap['signed_up']}\n"
+                f"   Failed   : {snap['failed']}\n"
+                f"   Stale    : {snap['stale']}", force=True)
             try: c = await process_panel(uid, fb_url, i, len(fb_urls), app.bot, chat_id)
             except Exception as exc:
                 log.exception(f"[U{uid}] panel {i} crashed: {exc}"); c = {}
             for k in snap: snap[k] += int(c.get(k, 0) or 0)
         report = (
-            ("🛑 *Batch stopped*" if user_batch_stop.get(uid) else "🏁 *Batch complete*") + "\n\n"
+            ("🛑 *Batch Stopped*" if user_batch_stop.get(uid) else "🏁 *Batch Complete*") + "\n\n"
             f"Checked  : {snap['checked']}\n"
             f"Deleted  : {snap['deleted']}\n"
             f"Signed up: {snap['signed_up']}\n"
@@ -677,8 +667,8 @@ def running_keyboard() -> ReplyKeyboardMarkup:
 
 def admin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👥 Manage Access Users", callback_data="adm:users")],
-        [InlineKeyboardButton("🔥 Clear MY Firebase", callback_data="adm:clear_fb")],
+        [InlineKeyboardButton("👥 Manage Authorized Users", callback_data="adm:users")],
+        [InlineKeyboardButton("🔥 Clear My Firebase URLs", callback_data="adm:clear_fb")],
         [InlineKeyboardButton("◀️ Close", callback_data="adm:close")],
     ])
 
@@ -703,9 +693,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🌙 *Swiggy Auto Bot v5 (Firebase Delete → Signup)*\n\n"
         f"*Firebases:* {len(urls)}\n{fb_line}\n"
         f"*Proxies:* {len(plist)}\n"
-        f"*Signup name:* `{SIGNUP_NAME}`\n\n"
-        f"*Firebase AUTO*\nAdd FB → Run Batch → login → delete → signup → JSON\n\n"
-        f"*Manual*\nNumber → OTP → Instant JSON file",
+        f"*Signup Name:* `{SIGNUP_NAME}`\n\n"
+        f"*Automated Firebase Mode*\nAdd Firebase → Run Batch → Login → Delete → Signup → JSON\n\n"
+        f"*Manual Mode*\nEnter Number → Enter OTP → Instant JSON File",
         parse_mode="Markdown", reply_markup=main_keyboard(user.id))
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -728,8 +718,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["awaiting_txt_convert"] = True
         await update.message.reply_text(
             "📄 *Convert Any File to .TXT*\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "कोई भी फाइल (JSON, CSV, LOG, PY, HTML आदि) यहाँ भेजें — मैं उसे `.txt` में बदल कर वापस भेज दूँगा।\n\n"
-            "बाहर निकलने के लिए `/cancel` भेजें या कोई दूसरा बटन दबाएँ।",
+            "Send any file (JSON, CSV, LOG, PY, HTML, etc.) here and I will convert it into a `.txt` file.\n\n"
+            "Send `/cancel` or tap another button to exit.",
             parse_mode="Markdown", reply_markup=main_keyboard(uid))
         return
     if text == "➕ Add Admin":
@@ -739,9 +729,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.clear()
         context.user_data["awaiting_add_admin"] = True
         await update.message.reply_text(
-            "👤 *Add Admin (Bot Access)*\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "जिस यूज़र को बॉट का एक्सेस देना है, उसकी **Telegram User ID** (सिर्फ़ नंबर, जैसे: `123456789`) यहाँ भेजें।\n\n"
-            "रद्द करने के लिए `/cancel` भेजें।",
+            "👤 *Grant Bot Access*\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            "Send the numeric **Telegram User ID** (e.g., `123456789`) of the user you wish to authorize.\n\n"
+            "Send `/cancel` to abort.",
             parse_mode="Markdown", reply_markup=main_keyboard(uid))
         return
     if text == "🛠 Admin Panel":
@@ -752,27 +742,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"🛠 *Admin Panel*\n"
             f"Owner ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
-            f"Added Users: *{len(extra_users)}*\n"
+            f"Authorized Users: *{len(extra_users)}*\n"
             f"Mode: *Private DM Only (100% Isolated Data)*",
             parse_mode="Markdown", reply_markup=admin_keyboard())
         return
     if text == "➕ Add Firebase":
-        await update.message.reply_text("➕ Send Realtime DB URL(s) or a file containing URLs — space/newline separated.\nAny format works: `myproject`, `https://x.firebaseio.com`, region URLs, or sref links.", parse_mode="Markdown")
+        await update.message.reply_text("➕ Send Realtime DB URL(s) or a file containing URLs (space or newline separated).\nSupported formats: `myproject`, `https://x.firebaseio.com`, regional URLs, or sref links.", parse_mode="Markdown")
         context.user_data["awaiting_fb_add"] = True; return
     if text == "📋 List Firebase":
         urls = load_firebase_urls(uid)
-        if not urls: await update.message.reply_text("📋 None configured."); return
-        lines = [f"📋 *{len(urls)} Firebase(s):*", ""] + [f"{i}. `{u}`" for i, u in enumerate(urls, 1)]
+        if not urls: await update.message.reply_text("📋 No Firebase URLs configured."); return
+        lines = [f"📋 *{len(urls)} Configured Firebase(s):*", ""] + [f"{i}. `{u}`" for i, u in enumerate(urls, 1)]
         await _send_long_msg(update.message, "\n".join(lines)); return
     if text == "➖ Remove Firebase":
         urls = load_firebase_urls(uid)
-        if not urls: await update.message.reply_text("❌ Nothing to remove."); return
+        if not urls: await update.message.reply_text("❌ No Firebase URLs to remove."); return
         rows = [[InlineKeyboardButton(f"❌ {_short(u)}", callback_data=f"fb_del:{i}")] for i, u in enumerate(urls[:30])]
         rows.append([InlineKeyboardButton(f"🗑 Remove ALL ({len(urls)})", callback_data="fb_del_all")])
-        await update.message.reply_text("Pick to remove:", reply_markup=InlineKeyboardMarkup(rows)); return
+        await update.message.reply_text("Select a Firebase URL to remove:", reply_markup=InlineKeyboardMarkup(rows)); return
     if text == "🌐 Proxies":
         plist = u_proxy_list(uid)
-        lines = [f"🌐 *Proxies:* {len(plist)}"]
+        lines = [f"🌐 *Configured Proxies:* {len(plist)}"]
         if plist:
             for i, p in enumerate(plist[:20], 1): lines.append(f"{i}. `{mask_proxy(p)}`")
             if len(plist) > 20: lines.append(f"… +{len(plist) - 20} more")
@@ -786,42 +776,42 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "🛑 Stop Batch":
         btask = user_batch_tasks.get(uid)
         if not user_batch_running.get(uid) and (btask is None or btask.done()):
-            await update.message.reply_text("ℹ️ No batch is running.", reply_markup=main_keyboard(uid)); return
+            await update.message.reply_text("ℹ️ No batch is currently running.", reply_markup=main_keyboard(uid)); return
         user_batch_stop[uid] = True
         if btask is not None and not btask.done(): btask.cancel()
-        await update.message.reply_text("🛑 Batch stop ho gaya.", reply_markup=main_keyboard(uid)); return
+        await update.message.reply_text("🛑 Batch stopped.", reply_markup=main_keyboard(uid)); return
     if text == "🚀 Run Batch":
         if user_batch_running.get(uid):
-            await update.message.reply_text("⏳ Batch already running. Tap *🛑 Stop Batch* to stop.",
+            await update.message.reply_text("⏳ A batch is already running. Tap *🛑 Stop Batch* to stop.",
                                             parse_mode="Markdown", reply_markup=running_keyboard()); return
         if not load_firebase_urls(uid):
-            await update.message.reply_text("❌ Add a Firebase first."); return
+            await update.message.reply_text("❌ Please add a Firebase URL first."); return
         user_batch_running[uid] = True
         user_batch_stop[uid] = False
         user_batch_tasks[uid] = asyncio.create_task(run_batch(context.application, uid, chat_id))
-        await update.message.reply_text("🚀 Firebase batch started…\nTap *🛑 Stop Batch* anytime to stop and get report.",
+        await update.message.reply_text("🚀 Firebase batch started…\nTap *🛑 Stop Batch* anytime to stop and view the report.",
                                         parse_mode="Markdown", reply_markup=running_keyboard()); return
     if text == "✍️ Manual":
         context.user_data.clear(); context.user_data["manual"] = {"step": "phone"}
         await update.message.reply_text(
             "📱 **Step 1 of 2: Enter Mobile Number**\n━━━━━━━━━━━━━━━━━━━━━━\n"
-            "Kripya apna **10-digit mobile number** yahan bhejein (jaise: `9876543210`):",
+            "Please enter the **10-digit mobile number** (e.g., `9876543210`):",
             parse_mode="Markdown"); return
     if text == "📊 Status":
         urls = load_firebase_urls(uid)
         usess = user_active_sessions.get(uid) or {}
         plist = u_proxy_list(uid)
         stale_cnt = len(u_load_stale(uid))
-        lines = ["📊 *Status*", f"Running : *{'Yes' if user_batch_running.get(uid) else 'No'}*",
+        lines = ["📊 *System Status*", f"Running : *{'Yes' if user_batch_running.get(uid) else 'No'}*",
                  f"FBs     : *{len(urls)}*", f"Sessions: *{len(usess)}*",
                  f"Proxies : *{len(plist)}*", f"Stale   : *{stale_cnt}*"]
         if usess:
-            lines.append(""); lines.append("✅ *Logged:*")
+            lines.append(""); lines.append("✅ *Active Sessions:*")
             for p in sorted(usess.keys())[:20]: lines.append(f"• `{p}`")
         await _send_long_msg(update.message, "\n".join(lines), reply_markup=main_keyboard(uid)); return
     if text == "📤 Withdraw":
         stock = len(u_ready_json_files(uid)); context.user_data["await_withdraw"] = True
-        await update.message.reply_text(f"📦 Store ready: *{stock}* JSON\nKitne withdraw karne hain? Number bhejo.\n/cancel",
+        await update.message.reply_text(f"📦 Available JSON Stock: *{stock}*\nEnter the quantity you want to withdraw, or send `/cancel`.",
                                         parse_mode="Markdown", reply_markup=main_keyboard(uid)); return
     if text == "🚪 Reset":
         btask = user_batch_tasks.get(uid)
@@ -829,9 +819,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_batch_stop[uid] = True; btask.cancel()
         user_batch_running[uid] = False; context.user_data.clear(); wiped = u_wipe_store(uid)
         await update.message.reply_text(
-            "✅ *Reset done*\n" f"Used numbers: `{wiped['numbers']}`\n"
-            f"Ready JSON: `{wiped['ready']}`\n" f"Withdrawn JSON: `{wiped['withdrawn']}`\n"
-            "Sab delete. Numbers dubara use ho sakte hain.",
+            "✅ *Reset Complete*\n"
+            f"Used Numbers  : `{wiped['numbers']}`\n"
+            f"Ready JSON    : `{wiped['ready']}`\n"
+            f"Withdrawn JSON: `{wiped['withdrawn']}`\n"
+            "All records cleared. Numbers can now be reused.",
             parse_mode="Markdown", reply_markup=main_keyboard(uid)); return
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -849,7 +841,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["awaiting_fb_add"] = False
         orig_name = doc.file_name or "file.txt"
-        status_msg = await update.message.reply_text(f"⏳ `{orig_name}` से Firebase लिंक निकाले जा रहे हैं...", parse_mode="Markdown")
+        status_msg = await update.message.reply_text(f"⏳ Extracting Firebase links from `{orig_name}`...", parse_mode="Markdown")
         try:
             tg_file = await context.bot.get_file(doc.file_id)
             raw_bytes = await tg_file.download_as_bytearray()
@@ -883,12 +875,12 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _send_long_msg(update.message, "\n".join(out_lines), reply_markup=main_keyboard(uid))
         except Exception as e:
             log.warning(f"fb file extract error: {e}")
-            await status_msg.edit_text(f"❌ फ़ाइल पढ़ने में समस्या आई: `{e}`", parse_mode="Markdown")
+            await status_msg.edit_text(f"❌ Failed to read file: `{e}`", parse_mode="Markdown")
         return
 
     if not context.user_data.get("awaiting_txt_convert"):
         await update.message.reply_text(
-            "ℹ️ किसी भी फाइल को `.txt` में बदलने के लिए पहले *📄 Convert to TXT* बटन दबाएँ।",
+            "ℹ️ Tap *📄 Convert to TXT* first before sending a file for conversion.",
             parse_mode="Markdown", reply_markup=main_keyboard(uid))
         return
 
@@ -900,7 +892,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     base_name, _ = os.path.splitext(orig_name)
     txt_filename = f"{base_name}.txt"
 
-    status_msg = await update.message.reply_text(f"⏳ `{orig_name}` को `.txt` में कन्वर्ट किया जा रहा है...", parse_mode="Markdown")
+    status_msg = await update.message.reply_text(f"⏳ Converting `{orig_name}` to `.txt`...", parse_mode="Markdown")
     try:
         tg_file = await context.bot.get_file(doc.file_id)
         raw_bytes = await tg_file.download_as_bytearray()
@@ -921,7 +913,7 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.delete()
     except Exception as e:
         log.warning(f"txt convert error: {e}")
-        await status_msg.edit_text(f"❌ कन्वर्ट करने में समस्या आई: `{e}`", parse_mode="Markdown")
+        await status_msg.edit_text(f"❌ Conversion failed: `{e}`", parse_mode="Markdown")
 
 async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
@@ -940,36 +932,36 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if txt.lower() in ("/cancel", "cancel"):
             context.user_data.pop("awaiting_add_admin", None)
-            await update.message.reply_text("❌ रद्द कर दिया गया।", reply_markup=main_keyboard(uid))
+            await update.message.reply_text("❌ Operation cancelled.", reply_markup=main_keyboard(uid))
             return
         clean_id = re.sub(r"\D", "", txt)
         if not clean_id or len(clean_id) < 5:
             await update.message.reply_text(
-                "❌ कृपया सही **Telegram User ID** (सिर्फ़ नंबर, जैसे: `123456789`) भेजें या `/cancel` करें:",
+                "❌ Please enter a valid numeric **Telegram User ID** (e.g., `123456789`) or send `/cancel`:",
                 parse_mode="Markdown")
             return
         target_uid = int(clean_id)
         context.user_data.pop("awaiting_add_admin", None)
         if is_admin(target_uid):
             await update.message.reply_text(
-                f"ℹ️ `{target_uid}` पहले से ही मेन Owner Admin है।",
+                f"ℹ️ `{target_uid}` is already an Owner Admin.",
                 parse_mode="Markdown", reply_markup=main_keyboard(uid))
             return
         grant_bot_access(target_uid)
         await update.message.reply_text(
-            f"✅ *एक्सेस दे दिया गया!*\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"✅ *Access Granted!*\n━━━━━━━━━━━━━━━━━━━━━━\n"
             f"🆔 User ID: `{target_uid}`\n"
-            f"अब यह यूज़र आपके बॉट को इस्तेमाल कर सकता है। इसका पूरा डेटा 100% अलग रहेगा।",
+            f"This user can now access the bot with 100% isolated storage.",
             parse_mode="Markdown", reply_markup=main_keyboard(uid))
         return
 
     if context.user_data.get("awaiting_txt_convert"):
         if txt.lower() in ("/cancel", "cancel"):
             context.user_data.pop("awaiting_txt_convert", None)
-            await update.message.reply_text("✅ Convert to TXT मोड बंद कर दिया गया है।", reply_markup=main_keyboard(uid))
+            await update.message.reply_text("✅ Convert to TXT mode closed.", reply_markup=main_keyboard(uid))
             return
         await update.message.reply_text(
-            "📎 कृपया कोई **फाइल (Document)** भेजें जिसे आप `.txt` में बदलना चाहते हैं।\n(बंद करने के लिए `/cancel` भेजें)",
+            "📎 Please upload a **file (Document)** to convert it into `.txt`.\n(Send `/cancel` to exit)",
             parse_mode="Markdown")
         return
 
@@ -996,9 +988,9 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("await_withdraw", None)
             await update.message.reply_text("Cancelled.", reply_markup=main_keyboard(uid)); return
         digits = re.sub(r"\D", "", txt); stock = len(u_ready_json_files(uid))
-        if not digits: await update.message.reply_text(f"Number bhejo. Stock {stock}."); return
+        if not digits: await update.message.reply_text(f"Please enter a valid number. Available stock: {stock}."); return
         qty = int(digits)
-        if qty < 1 or qty > stock: await update.message.reply_text(f"Stock {stock}. 1 se {stock} tak bhejo."); return
+        if qty < 1 or qty > stock: await update.message.reply_text(f"Available stock is {stock}. Enter a number between 1 and {stock}."); return
         context.user_data.pop("await_withdraw", None); files = u_take_json_files(uid, qty)
         bio = io.BytesIO()
         with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1006,7 +998,7 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bio.seek(0)
         bio.name = f"{uid}_{qty}.zip"
         await update.message.reply_document(document=bio, filename=bio.name,
-                                            caption=f"Withdrew {qty}. Left {len(u_ready_json_files(uid))}."); return
+                                            caption=f"Withdrew {qty} file(s). Remaining stock: {len(u_ready_json_files(uid))}."); return
     if context.user_data.get("awaiting_fb_add"):
         context.user_data["awaiting_fb_add"] = False
         added, errors = [], []
@@ -1032,7 +1024,7 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if step == "phone":
             phone = _clean_phone(txt)
             if not phone:
-                await update.message.reply_text("❌ **Invalid Number!** Kripya theek 10 अंकों ka mobile number bhejein:", parse_mode="Markdown"); return
+                await update.message.reply_text("❌ **Invalid Number!** Please enter a valid 10-digit mobile number:", parse_mode="Markdown"); return
             _proxy_ctx.set(u_sticky_proxy(uid, phone) or "")
             status_msg = await update.message.reply_text(f"⏳ Requesting OTP for `{phone}`...", parse_mode="Markdown")
             res = await request_otp(phone)
@@ -1041,11 +1033,11 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.pop("manual", None); return
             manual["phone"] = phone; manual["pending"] = res; manual["step"] = "login_otp"
             context.user_data["manual"] = manual
-            await status_msg.edit_text(f"✅ **OTP Sent Successfully!** 🚀\n📱 Number: `{phone}`\n\n💬 Kripya ab apna **OTP code** yahan enter karein:", parse_mode="Markdown"); return
+            await status_msg.edit_text(f"✅ **OTP Sent Successfully!** 🚀\n📱 Number: `{phone}`\n\n💬 Please enter the **OTP code** below:", parse_mode="Markdown"); return
         if step == "login_otp":
             otp = re.sub(r"\D", "", txt)
             if not (4 <= len(otp) <= 8):
-                await update.message.reply_text("❌ Valid OTP bhejo."); return
+                await update.message.reply_text("❌ Please enter a valid OTP."); return
             pending = manual.get("pending") or {}; phone = manual.get("phone") or ""
             _proxy_ctx.set(u_sticky_proxy(uid, phone) or "")
             status_msg = await update.message.reply_text("⏳ Verifying OTP with Swiggy server...")
@@ -1060,7 +1052,7 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"📱 Mobile: `{phone}`\n🆔 Customer ID: `{session.get('customerId')}`\n\n"
                 f"```json\n{txt_json}\n```", parse_mode="Markdown")
             context.user_data.pop("manual", None); return
-    await update.message.reply_text("🤷 Use keyboard buttons.", reply_markup=main_keyboard(uid))
+    await update.message.reply_text("🤷 Please use the keyboard buttons below.", reply_markup=main_keyboard(uid))
 
 # ─── CALLBACKS ───
 async def fb_del_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1072,10 +1064,10 @@ async def fb_del_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("🚫 Access Denied.", show_alert=True); return
     await q.answer()
     data = q.data or ""; urls = load_firebase_urls(uid)
-    if data == "fb_del_all": clear_firebase_urls(uid); await q.edit_message_text("🗑 All removed."); return
+    if data == "fb_del_all": clear_firebase_urls(uid); await q.edit_message_text("🗑 All Firebase URLs removed."); return
     if data.startswith("fb_del:"):
         try: idx = int(data.split(":", 1)[1])
-        except ValueError: await q.edit_message_text("❌ Invalid."); return
+        except ValueError: await q.edit_message_text("❌ Invalid selection."); return
         if 0 <= idx < len(urls):
             removed = urls.pop(idx); save_firebase_urls(uid, urls)
             await q.edit_message_text(f"🗑 Removed `{_short(removed)}`\nRemaining: *{len(urls)}*", parse_mode="Markdown")
@@ -1098,18 +1090,18 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "px:clear": u_proxy_clear(uid); await q.edit_message_text("🧹 All proxies cleared."); return
     if data == "px:rm":
         plist = u_proxy_list(uid)
-        if not plist: await q.edit_message_text("No proxies to remove."); return
+        if not plist: await q.edit_message_text("No proxies configured to remove."); return
         rows = []
         for i, p in enumerate(plist[:20]):
             rows.append([InlineKeyboardButton(f"❌ {mask_proxy(p)}", callback_data=f"px:del:{i}")])
         rows.append([InlineKeyboardButton("◀️ Back", callback_data="px:back")])
-        await q.edit_message_text("Pick to remove:", reply_markup=InlineKeyboardMarkup(rows)); return
+        await q.edit_message_text("Select a proxy to remove:", reply_markup=InlineKeyboardMarkup(rows)); return
     if data.startswith("px:del:"):
         idx = int(data.split(":")[2]); ok, msg = u_proxy_remove(uid, idx); plist = u_proxy_list(uid)
         body = (f"🗑 Removed: `{mask_proxy(msg)}`\n" if ok else f"❌ {msg}\n") + f"Remaining: *{len(plist)}*"
         await q.edit_message_text(body, parse_mode="Markdown"); return
     if data == "px:back":
-        plist = u_proxy_list(uid); lines = [f"🌐 *Proxies:* {len(plist)}"]
+        plist = u_proxy_list(uid); lines = [f"🌐 *Configured Proxies:* {len(plist)}"]
         if plist:
             for i, p in enumerate(plist[:20], 1): lines.append(f"{i}. `{mask_proxy(p)}`")
         else: lines.append("_None configured._")
@@ -1134,7 +1126,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         extra_users = [(u, rec) for u, rec in sorted(bot_users.items()) if u not in ADMIN_IDS and is_approved(u)]
         if not extra_users:
             await q.edit_message_text(
-                "👥 *Added Users:* 0\n\nअभी कोई अतिरिक्त यूज़र नहीं जोड़ा गया है। जोड़ने के लिए *➕ Add Admin* बटन दबाएँ।",
+                "👥 *Authorized Users:* 0\n\nNo additional users have been authorized yet. Tap *➕ Add Admin* to grant access.",
                 parse_mode="Markdown", reply_markup=admin_keyboard())
             return
         rows = []
@@ -1143,7 +1135,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rows.append([InlineKeyboardButton(label, callback_data=f"adm:del_u:{u}")])
         rows.append([InlineKeyboardButton("◀️ Back", callback_data="adm:panel")])
         await q.edit_message_text(
-            f"👥 *Added Users ({len(extra_users)}):*\nजिसका एक्सेस हटाना हो उस पर क्लिक करें:",
+            f"👥 *Authorized Users ({len(extra_users)}):*\nSelect a user to revoke access:",
             parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(rows))
         return
     if data.startswith("adm:del_u:"):
@@ -1153,23 +1145,23 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         revoke_bot_access(target_uid)
         await q.edit_message_text(
-            f"🗑 User `{target_uid}` का एक्सेस हटा दिया गया है।",
+            f"🗑 Access revoked for User `{target_uid}`.",
             parse_mode="Markdown", reply_markup=admin_keyboard())
         return
     if data == "adm:clear_fb":
-        await q.edit_message_text("⚠️ *Clear ALL of YOUR Firebase URLs?*", parse_mode="Markdown",
+        await q.edit_message_text("⚠️ *Clear ALL of your configured Firebase URLs?*", parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("✅ Yes, clear", callback_data="adm:clear_fb_yes"),
                 InlineKeyboardButton("❌ Cancel", callback_data="adm:panel")]])); return
     if data == "adm:clear_fb_yes":
         clear_firebase_urls(uid)
-        await q.edit_message_text("🔥 *Your Firebase URLs cleared.*", parse_mode="Markdown", reply_markup=admin_keyboard()); return
+        await q.edit_message_text("🔥 *Your Firebase URLs have been cleared.*", parse_mode="Markdown", reply_markup=admin_keyboard()); return
     if data == "adm:panel":
         extra_users = [u for u in bot_users if u not in ADMIN_IDS and is_approved(u)]
         await q.edit_message_text(
             f"🛠 *Admin Panel*\n"
             f"Owner ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
-            f"Added Users: *{len(extra_users)}*\n"
+            f"Authorized Users: *{len(extra_users)}*\n"
             f"Mode: *Private DM Only (100% Isolated Data)*",
             parse_mode="Markdown", reply_markup=admin_keyboard()); return
 
