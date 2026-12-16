@@ -1,2 +1,2 @@
-python-telegram-
+python-telegram-bot
 aiohttp
