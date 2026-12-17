@@ -260,6 +260,17 @@ def add_firebase_url(uid: int, url: str) -> List[str]:
         urls.append(url); save_firebase_urls(uid, urls)
     return urls
 
+def remove_firebase_urls_bulk(uid: int, to_remove: List[str]) -> int:
+    if not to_remove:
+        return 0
+    rem_set = {u.strip().rstrip("/") for u in to_remove}
+    urls = load_firebase_urls(uid)
+    kept = [u for u in urls if u.strip().rstrip("/") not in rem_set]
+    removed_count = len(urls) - len(kept)
+    if removed_count > 0:
+        save_firebase_urls(uid, kept)
+    return removed_count
+
 def clear_firebase_urls(uid: int) -> None:
     save_firebase_urls(uid, [])
 
@@ -549,14 +560,15 @@ async def _push_json(bot, uid: int, chat_id: int, phone: str, txt: str) -> str:
     return path
 
 # ─── PANEL DRIVER (PER USER) ───
-async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int, bot, chat_id: int) -> Dict[str, int]:
-    counts = {"checked": 0, "deleted": 0, "signed_up": 0, "failed": 0, "stale": 0}
+async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int, bot, chat_id: int) -> Dict[str, Any]:
+    counts: Dict[str, Any] = {"checked": 0, "deleted": 0, "signed_up": 0, "failed": 0, "stale": 0, "empty_db": False}
     clients = await fetch_clients(fb_url)
     if not clients:
+        counts["empty_db"] = True
         log.info(f"[U{uid}|panel {panel_idx}] no online devices")
         await _send_long_bot(bot, chat_id,
             f"📊 Panel {panel_idx}/{total_panels} (`{_short(fb_url)}`)\n"
-            f"   Status: 0 online devices found")
+            f"   Status: 0 online devices found (marked for removal)")
         return counts
     devs: List[Dict] = []
     for c in clients:
@@ -565,10 +577,11 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
         clean = _clean_phone(phone) if phone else None
         if clean: devs.append({"client_id": c["id"], "phone": clean, "fb_url": fb_url})
     if not devs:
+        counts["empty_db"] = True
         log.info(f"[U{uid}|panel {panel_idx}] no valid phones")
         await _send_long_bot(bot, chat_id,
             f"📊 Panel {panel_idx}/{total_panels} (`{_short(fb_url)}`)\n"
-            f"   Status: {len(clients)} online device(s), 0 valid phone numbers")
+            f"   Status: {len(clients)} online device(s), 0 valid phone numbers (marked for removal)")
         return counts
     sem = asyncio.Semaphore(max(1, SEND_CONCURRENCY))
     async def _check(dev):
@@ -628,12 +641,13 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
     return counts
 
 # ─── BATCH RUNNER (PER USER) ───
-async def run_batch(app: Application, uid: int, chat_id: int):
+async def run_batch(app: Application, uid: int, chat_id: int, start_panel: int = 1):
     if not chat_id:
         user_batch_running[uid] = False; return
     user_batch_stop[uid] = False
     snap = {"checked": 0, "deleted": 0, "signed_up": 0, "failed": 0, "stale": 0}
     user_batch_snapshots[uid] = snap
+    dead_fb_urls: List[str] = []
     progress: Optional[Progress] = None
     async def say(text: str, reply_markup=None):
         await _send_long_bot(app.bot, chat_id, text, reply_markup=reply_markup)
@@ -641,31 +655,56 @@ async def run_batch(app: Application, uid: int, chat_id: int):
         fb_urls = load_firebase_urls(uid)
         if not fb_urls:
             await say("❌ No Firebase URLs configured. Tap ➕ Add Firebase.", reply_markup=main_keyboard(uid)); return
+        total_panels = len(fb_urls)
+        start_idx = max(1, min(int(start_panel), total_panels))
         progress = Progress(app.bot, chat_id)
-        await progress.start("🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n🔄 Initializing…")
+        await progress.start(f"🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n🔄 Starting from panel {start_idx}/{total_panels}…")
         for i, fb_url in enumerate(fb_urls, 1):
+            if i < start_idx:
+                continue
             if user_batch_stop.get(uid): break
             await progress.update(
                 f"🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n"
-                f"📱 Panel {i}/{len(fb_urls)}\n"
+                f"📱 Panel {i}/{total_panels}\n"
                 f"   Checked  : {snap['checked']}\n"
                 f"   Deleted  : {snap['deleted']}\n"
                 f"   Signed up: {snap['signed_up']}\n"
                 f"   Failed   : {snap['failed']}\n"
                 f"   Stale    : {snap['stale']}", force=True)
-            try: c = await process_panel(uid, fb_url, i, len(fb_urls), app.bot, chat_id)
+            try: c = await process_panel(uid, fb_url, i, total_panels, app.bot, chat_id)
             except Exception as exc:
                 log.exception(f"[U{uid}] panel {i} crashed: {exc}"); c = {}
+            if c.get("empty_db"):
+                dead_fb_urls.append(fb_url)
             for k in snap: snap[k] += int(c.get(k, 0) or 0)
+        removed_count = 0
+        if dead_fb_urls:
+            removed_count = remove_firebase_urls_bulk(uid, dead_fb_urls)
         report = (
             ("🛑 *Batch Stopped*" if user_batch_stop.get(uid) else "🏁 *Batch Complete*") + "\n\n"
-            f"Checked  : {snap['checked']}\n"
-            f"Deleted  : {snap['deleted']}\n"
-            f"Signed up: {snap['signed_up']}\n"
-            f"Failed   : {snap['failed']}\n"
-            f"Stale    : {snap['stale']}")
+            f"Start Panel: {start_idx}/{total_panels}\n"
+            f"Checked    : {snap['checked']}\n"
+            f"Deleted    : {snap['deleted']}\n"
+            f"Signed up  : {snap['signed_up']}\n"
+            f"Failed     : {snap['failed']}\n"
+            f"Stale      : {snap['stale']}\n"
+            f"Removed 0# : {removed_count}")
         if progress: await progress.finish(report)
         else: await say(report, reply_markup=main_keyboard(uid))
+        if dead_fb_urls:
+            bio = io.BytesIO(("\n".join(dead_fb_urls) + "\n").encode("utf-8"))
+            fname = f"removed_dead_firebases_{int(time.time())}.txt"
+            bio.name = fname
+            try:
+                await app.bot.send_document(
+                    chat_id=chat_id,
+                    document=bio,
+                    filename=fname,
+                    caption=f"🗑 Auto-removed {len(dead_fb_urls)} Firebase panel(s) with 0 valid numbers.",
+                    reply_markup=main_keyboard(uid)
+                )
+            except Exception as e:
+                log.warning(f"send removed fb file: {e}")
     except asyncio.CancelledError:
         try:
             if progress: await progress.finish("🛑 Batch cancelled.")
@@ -744,6 +783,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("awaiting_txt_convert", None)
     if text != "➕ Add Admin":
         context.user_data.pop("awaiting_add_admin", None)
+    if text != "🚀 Run Batch":
+        context.user_data.pop("awaiting_batch_start", None)
 
     if text == "📄 Convert to TXT":
         context.user_data.clear()
@@ -816,13 +857,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user_batch_running.get(uid):
             await update.message.reply_text("⏳ A batch is already running. Tap *🛑 Stop Batch* to stop.",
                                             parse_mode="Markdown", reply_markup=running_keyboard()); return
-        if not load_firebase_urls(uid):
+        urls = load_firebase_urls(uid)
+        if not urls:
             await update.message.reply_text("❌ Please add a Firebase URL first."); return
-        user_batch_running[uid] = True
-        user_batch_stop[uid] = False
-        user_batch_tasks[uid] = asyncio.create_task(run_batch(context.application, uid, chat_id))
-        await update.message.reply_text("🚀 Firebase batch started…\nTap *🛑 Stop Batch* anytime to stop and view the report.",
-                                        parse_mode="Markdown", reply_markup=running_keyboard()); return
+        context.user_data["awaiting_batch_start"] = True
+        await update.message.reply_text(
+            f"🔢 *Start Panel Selection*\n━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Total configured Firebase panels: *{len(urls)}*\n"
+            f"Enter the panel number to start from (1 to {len(urls)}):\n"
+            f"Send `/cancel` to abort.",
+            parse_mode="Markdown"); return
     if text == "✍️ Manual":
         context.user_data.clear(); context.user_data["manual"] = {"step": "phone"}
         await update.message.reply_text(
@@ -957,6 +1001,37 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     txt = (update.message.text or "").strip()
+    if context.user_data.get("awaiting_batch_start"):
+        if txt.lower() in ("/cancel", "cancel"):
+            context.user_data.pop("awaiting_batch_start", None)
+            await update.message.reply_text("❌ Batch start cancelled.", reply_markup=main_keyboard(uid))
+            return
+        urls = load_firebase_urls(uid)
+        if not urls:
+            context.user_data.pop("awaiting_batch_start", None)
+            await update.message.reply_text("❌ Please add a Firebase URL first.", reply_markup=main_keyboard(uid))
+            return
+        digits = re.sub(r"\D", "", txt)
+        if not digits:
+            await update.message.reply_text(f"❌ Please enter a valid panel number between 1 and {len(urls)}, or `/cancel`.", parse_mode="Markdown")
+            return
+        start_num = int(digits)
+        if start_num < 1 or start_num > len(urls):
+            await update.message.reply_text(f"❌ Number must be between 1 and {len(urls)}. Try again or `/cancel`.", parse_mode="Markdown")
+            return
+        context.user_data.pop("awaiting_batch_start", None)
+        if user_batch_running.get(uid):
+            await update.message.reply_text("⏳ A batch is already running. Tap *🛑 Stop Batch* to stop.",
+                                            parse_mode="Markdown", reply_markup=running_keyboard())
+            return
+        user_batch_running[uid] = True
+        user_batch_stop[uid] = False
+        user_batch_tasks[uid] = asyncio.create_task(run_batch(context.application, uid, chat_id, start_panel=start_num))
+        await update.message.reply_text(
+            f"🚀 Firebase batch started from panel *{start_num}/{len(urls)}*…\nTap *🛑 Stop Batch* anytime to stop and view the report.",
+            parse_mode="Markdown", reply_markup=running_keyboard())
+        return
+
     if context.user_data.get("awaiting_add_admin"):
         if not is_admin(uid):
             context.user_data.pop("awaiting_add_admin", None)
