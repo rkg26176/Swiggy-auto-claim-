@@ -34,6 +34,7 @@ DONE_PHONES: set = set()
 STALE_NUMBERS: set = set()
 active_sessions: Dict[str, Dict] = {}
 _proxy_i = 0
+_BAD_PROXIES: Dict[str, float] = {}
 _proxy_ctx = contextvars.ContextVar("swiggy_proxy", default="")
 _proxy_pool_ctx = contextvars.ContextVar("swiggy_proxy_pool", default=None)
 _jar_ctx = contextvars.ContextVar("swiggy_jar", default=None)
@@ -359,6 +360,11 @@ def session_json_text(session: Dict) -> str:
     return json.dumps(canonical_session(session), indent=4, ensure_ascii=False)
 
 # ─── PROXY ───
+def _mark_bad_proxy(proxy_url: Optional[str], cooldown_sec: int = 300) -> None:
+    if not proxy_url:
+        return
+    _BAD_PROXIES[proxy_url] = time.monotonic() + cooldown_sec
+
 def _split_proxy_auth(proxy_url: Optional[str]) -> Tuple[Optional[str], Optional[aiohttp.BasicAuth]]:
     if not proxy_url:
         return None, None
@@ -397,9 +403,11 @@ def _sticky_proxy(phone: str) -> Optional[str]:
 
 def _next_proxy(attempt: int = 0) -> Optional[str]:
     global _proxy_i
-    pool = _proxy_pool_ctx.get() or PROXY_LIST
+    now = time.monotonic()
+    raw_pool = list(_proxy_pool_ctx.get() or PROXY_LIST)
+    pool = [p for p in raw_pool if _BAD_PROXIES.get(p, 0) <= now] or raw_pool
     pinned = _proxy_ctx.get()
-    if pinned and attempt == 0:
+    if pinned and attempt == 0 and _BAD_PROXIES.get(pinned, 0) <= now:
         return pinned
     if not pool:
         return pinned or None
@@ -462,7 +470,7 @@ def proxy_remove(idx: int) -> Tuple[bool, str]:
     removed = PROXY_LIST.pop(idx); _save_proxy_file(PROXY_LIST); return True, removed
 
 def proxy_clear() -> None:
-    PROXY_LIST.clear(); _save_proxy_file(PROXY_LIST)
+    PROXY_LIST.clear(); _BAD_PROXIES.clear(); _save_proxy_file(PROXY_LIST)
 
 def proxy_list() -> List[str]: return list(PROXY_LIST)
 
@@ -480,7 +488,7 @@ async def _http_json(method, url, *, headers=None, params=None, json_body=None, 
     last_status, last_data = 0, {}
     pool = _proxy_pool_ctx.get() or PROXY_LIST
     has_proxies = bool(use_proxy and (pool or _proxy_ctx.get()))
-    attempts = max(3, min(5, len(pool) + 1)) if has_proxies else 2
+    attempts = max(4, min(8, len(pool) + 2)) if has_proxies else 2
     for attempt in range(attempts):
         raw_proxy = _next_proxy(attempt) if has_proxies else None
         proxy_url, proxy_auth = _split_proxy_auth(raw_proxy)
@@ -505,12 +513,22 @@ async def _http_json(method, url, *, headers=None, params=None, json_body=None, 
                     if ht: data["_hdr_token"] = ht
                     if resp.headers.get("tid") or resp.headers.get("Tid"): data["_hdr_tid"] = resp.headers.get("tid") or resp.headers.get("Tid")
                     if resp.headers.get("sid") or resp.headers.get("Sid"): data["_hdr_sid"] = resp.headers.get("sid") or resp.headers.get("Sid")
-                    if resp.status in (403, 407, 429, 502, 503, 520, 521, 522, 524) and attempt + 1 < attempts:
+                    if resp.status == 407:
+                        _mark_bad_proxy(raw_proxy, 900)
                         last_status, last_data = resp.status, data
-                        await asyncio.sleep(0.5 + 0.3 * attempt); continue
+                        if attempt + 1 < attempts:
+                            await asyncio.sleep(0.3); continue
+                    if resp.status in (403, 429, 502, 503, 520, 521, 522, 524):
+                        if resp.status == 403:
+                            _mark_bad_proxy(raw_proxy, 90)
+                        last_status, last_data = resp.status, data
+                        if attempt + 1 < attempts:
+                            await asyncio.sleep(0.5 + 0.3 * attempt); continue
                     return resp.status, data
         except Exception as e:
             err_str = str(e)
+            if any(k in err_str for k in ("407", "Connect call failed", "Cannot connect to host", "Proxy")):
+                _mark_bad_proxy(raw_proxy, 600)
             log.debug(f"http {method} {url} proxy={proxy_url}: {type(e).__name__}: {err_str}")
             last_status, last_data = 0, {"error": err_str}
             await asyncio.sleep(0.4 + 0.2 * attempt)
@@ -537,10 +555,15 @@ async def _http_raw(method, url, *, headers=None, params=None, json_body=None, t
                     try: data = json.loads(raw.decode("utf-8", errors="ignore")) if raw else None
                     except Exception: data = None
                     if resp.status in (403, 407, 429, 502, 503) and attempt + 1 < attempts:
+                        if resp.status == 407:
+                            _mark_bad_proxy(raw_proxy, 900)
                         await asyncio.sleep(0.5); continue
                     return resp.status, data
         except Exception as e:
-            log.debug(f"http_raw {method} {url}: {e}")
+            err_str = str(e)
+            if any(k in err_str for k in ("407", "Connect call failed", "Cannot connect to host", "Proxy")):
+                _mark_bad_proxy(raw_proxy, 600)
+            log.debug(f"http_raw {method} {url}: {err_str}")
             await asyncio.sleep(0.3)
     return last_status, last_data
 
