@@ -906,3 +906,148 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"🎉 **Login Successful!** ✨\n━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"📱 Mobile: `{phone}`\n🆔 Customer ID: `{session.get('customerId')}`\n\n"
                 f"```json\n{txt_json}\n```", parse_mode="Markdown")
+            context.user_data.pop("manual", None); return
+    await update.message.reply_text("🤷 Use keyboard buttons.", reply_markup=main_keyboard(uid))
+
+# ─── CALLBACKS ───
+async def schedule_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global schedule_task, lock_loop_task, schedule_target_dt
+    q = update.callback_query
+    if q.message and q.message.chat.type != "private":
+        await q.answer("🚫 Private DM only.", show_alert=True); return
+    if not is_approved(q.from_user.id):
+        await q.answer("🚫 Access Denied.", show_alert=True); return
+    await q.answer()
+    data = q.data or ""
+    if data in ("sch:today", "sch:tomorrow"):
+        day = data.split(":", 1)[1]
+        context.user_data["awaiting_schedule_time"] = day
+        await q.edit_message_text(
+            f"⏰ *{day.title()}* selected.\n\n"
+            f"Send target time (e.g. `18:30` or `06:30 PM`).\n"
+            f"Batch will start **3 hours before** this time.",
+            parse_mode="Markdown")
+        return
+    if data == "sch:stop":
+        stopped = []
+        if schedule_task and not schedule_task.done():
+            schedule_task.cancel(); stopped.append("Schedule")
+        schedule_target_dt = None
+        if lock_loop_task and not lock_loop_task.done():
+            lock_loop_task.cancel(); stopped.append("3h Auto-Lock")
+        msg = ", ".join(stopped) if stopped else "Nothing was running"
+        await q.edit_message_text(f"🛑 Stopped: *{msg}*.", parse_mode="Markdown")
+        return
+
+async def fb_del_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.message and q.message.chat.type != "private":
+        await q.answer("🚫 Private DM only.", show_alert=True); return
+    if not is_approved(q.from_user.id):
+        await q.answer("🚫 Access Denied.", show_alert=True); return
+    await q.answer()
+    data = q.data or ""; urls = load_firebase_urls()
+    if data == "fb_del_all": clear_firebase_urls(); await q.edit_message_text("🗑 All removed."); return
+    if data.startswith("fb_del:"):
+        try: idx = int(data.split(":", 1)[1])
+        except ValueError: await q.edit_message_text("❌ Invalid."); return
+        if 0 <= idx < len(urls):
+            removed = urls.pop(idx); save_firebase_urls(urls)
+            await q.edit_message_text(f"🗑 Removed `{_short(removed)}`\nRemaining: *{len(urls)}*", parse_mode="Markdown")
+
+async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.message and q.message.chat.type != "private":
+        await q.answer("🚫 Private DM only.", show_alert=True); return
+    if not is_approved(q.from_user.id):
+        await q.answer("🚫 Access Denied.", show_alert=True); return
+    await q.answer()
+    data = q.data or ""
+    if data == "px:add":
+        context.user_data["awaiting_proxy_add"] = True
+        await q.edit_message_text(
+            "📥 Send one or more proxies, one per line:\n"
+            "• `http://user:pass@host:port`\n• `socks5://host:port`\n• `host:port`\n• `host:port:user:pass`\n\n"
+            "Send `/cancel` to abort.", parse_mode="Markdown"); return
+    if data == "px:clear": proxy_clear(); await q.edit_message_text("🧹 All proxies cleared."); return
+    if data == "px:rm":
+        plist = proxy_list()
+        if not plist: await q.edit_message_text("No proxies to remove."); return
+        rows = []
+        for i, p in enumerate(plist[:20]):
+            rows.append([InlineKeyboardButton(f"❌ {mask_proxy(p)}", callback_data=f"px:del:{i}")])
+        rows.append([InlineKeyboardButton("◀️ Back", callback_data="px:back")])
+        await q.edit_message_text("Pick to remove:", reply_markup=InlineKeyboardMarkup(rows)); return
+    if data.startswith("px:del:"):
+        idx = int(data.split(":")[2]); ok, msg = proxy_remove(idx); plist = proxy_list()
+        body = (f"🗑 Removed: `{mask_proxy(msg)}`\n" if ok else f"❌ {msg}\n") + f"Remaining: *{len(plist)}*"
+        await q.edit_message_text(body, parse_mode="Markdown"); return
+    if data == "px:back":
+        plist = proxy_list(); lines = [f"🌐 *Proxies:* {len(plist)}"]
+        if plist:
+            for i, p in enumerate(plist[:20], 1): lines.append(f"{i}. `{mask_proxy(p)}`")
+        else: lines.append("_None configured._")
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Add", callback_data="px:add"),
+             InlineKeyboardButton("🗑 Remove", callback_data="px:rm")],
+            [InlineKeyboardButton("🧹 Clear ALL", callback_data="px:clear")],
+        ])
+        await q.edit_message_text("\n".join(lines), parse_mode="Markdown", reply_markup=kb); return
+
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if q.message and q.message.chat.type != "private":
+        await q.answer("🚫 Private DM only.", show_alert=True); return
+    uid = q.from_user.id if q.from_user else 0
+    if not is_approved(uid):
+        await q.answer("🚫 Access Denied.", show_alert=True); return
+    await q.answer()
+    data = q.data or ""
+    if data == "adm:close": await q.edit_message_text("Closed."); return
+    if data == "adm:clear_fb":
+        await q.edit_message_text("⚠️ *Clear ALL Firebase URLs?*", parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ Yes, clear", callback_data="adm:clear_fb_yes"),
+                InlineKeyboardButton("❌ Cancel", callback_data="adm:panel")]])); return
+    if data == "adm:clear_fb_yes":
+        clear_firebase_urls()
+        await q.edit_message_text("🔥 *All Firebase URLs cleared.*", parse_mode="Markdown", reply_markup=admin_keyboard()); return
+    if data == "adm:panel":
+        await q.edit_message_text(
+            f"🛠 *Admin Panel*\n"
+            f"Admin ID: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\n"
+            f"Mode: *Private DM Only*",
+            parse_mode="Markdown", reply_markup=admin_keyboard()); return
+
+# ─── MAIN ───
+def main():
+    active_sessions.clear()
+    load_bot_users(); load_stale(); load_done_phones(); load_proxies_into_memory()
+
+    def _exc_handler(loop, context):
+        msg = context.get("message", "")
+        if any(x in msg for x in ("GeneratorExit", "Task was destroyed", "never retrieved")): return
+        loop.default_exception_handler(context)
+    try:
+        loop = asyncio.get_event_loop(); loop.set_exception_handler(_exc_handler)
+    except Exception: pass
+
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_cmd, filters=filters.ChatType.PRIVATE))
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.Regex(
+            r"^(🚀 Run Batch|⏰ Schedule|✍️ Manual|📄 Convert to TXT|📊 Status|"
+            r"➕ Add Firebase|📋 List Firebase|➖ Remove Firebase|"
+            r"🌐 Proxies|📤 Withdraw|🚪 Reset|🛠 Admin Panel|🛑 Stop Batch)$"),
+        button_handler))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.Document.ALL, document_handler))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, free_text_handler))
+    app.add_handler(CallbackQueryHandler(schedule_callback, pattern=r"^sch:"))
+    app.add_handler(CallbackQueryHandler(fb_del_callback, pattern=r"^fb_del"))
+    app.add_handler(CallbackQueryHandler(proxy_callback, pattern=r"^px:"))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:"))
+    log.info(f"🌐 v5 private DM ready · admins={sorted(ADMIN_IDS)} · proxies={len(PROXY_LIST)} · name={SIGNUP_NAME} · sms_wait={int(SMS_WAIT_TIMEOUT)}s")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
