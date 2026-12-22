@@ -199,7 +199,7 @@ def wipe_store() -> Dict[str, int]:
                 except Exception: pass
     active_sessions.clear(); log.info(f"store wiped {counts}"); return counts
 
-# ─── FIREBASE URL ───
+# ─── FIREBASE URL (FIXED — NO SPLITTING ON REGIONAL SUBDOMAINS) ───
 _FB_REGIONS = ("us-central1","us-east1","us-east4","us-west1","us-west2","europe-west1","europe-west2","europe-west3","europe-west6","asia-southeast1","asia-southeast2","asia-northeast1","asia-northeast2","asia-south1","asia-east1","asia-east2","australia-southeast1","southamerica-east1")
 _FB_HOST_SUFFIXES = (".firebaseio.com", ".firebasedatabase.app")
 
@@ -242,13 +242,45 @@ def _normalize_fb_url(url: str) -> str:
     return f"https://{host}"
 
 def extract_urls_from_text(text: str) -> List[str]:
-    urls = []
-    for pat in [r'https?://[a-zA-Z0-9\.\-]+\.(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s]*)?', r'[a-zA-Z0-9\.\-]+\.(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s]*)?', r'https?://[^\s]+\?s=[A-Za-z0-9+/=%]+']:
-        for m in re.findall(pat, text):
-            u = m.strip().rstrip('.,;:!?)$\'"')
-            if not u.startswith('http'): u = 'https://' + u
-            if not u.endswith('/'): u += '/'
-            urls.append(u)
+    """
+    Matches full Firebase URLs from http(s):// up to .firebaseio.com or
+    .firebasedatabase.app without splitting regional subdomains like
+    https://rahul-ka-default-rtdb.us-central1.firebasedatabase.app
+    """
+    urls: List[str] = []
+    # First capture full http(s) URLs strictly end-to-end
+    full_pat = re.compile(
+        r"https?://(?:[a-zA-Z0-9\-]+\.)+(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s\"'<>]*)?",
+        re.IGNORECASE,
+    )
+    masked_text = text
+    for m in full_pat.finditer(text):
+        u = m.group(0).strip().rstrip(".,;:!?)$'\"")
+        if not u.endswith("/"):
+            u += "/"
+        urls.append(u)
+        # Mask matched span so secondary bare-domain regex cannot re-match a suffix
+        start, end = m.span()
+        masked_text = masked_text[:start] + (" " * (end - start)) + masked_text[end:]
+
+    # Capture bare domains (without http/https) only from unmatched text
+    bare_pat = re.compile(
+        r"\b(?:[a-zA-Z0-9\-]+\.)+(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s\"'<>]*)?",
+        re.IGNORECASE,
+    )
+    for m in bare_pat.finditer(masked_text):
+        u = m.group(0).strip().rstrip(".,;:!?)$'\"")
+        u = "https://" + u
+        if not u.endswith("/"):
+            u += "/"
+        urls.append(u)
+
+    # Capture ?s= encoded panel links
+    sref_pat = re.compile(r"https?://[^\s]+\?s=[A-Za-z0-9+/=%]+")
+    for m in sref_pat.findall(text):
+        u = m.strip().rstrip(".,;:!?)$'\"")
+        urls.append(u)
+
     return list(dict.fromkeys(urls))
 
 def _collect_panels_from_text(text: str) -> List[str]:
@@ -849,32 +881,4 @@ async def confirm_delete(session: Dict, otp: str) -> Dict:
     if sc == 29: return {"ok": False, "statusCode": 29, "msg": "invalid_otp", "data": data}
     if sc == 999: return {"ok": False, "statusCode": 999, "msg": "session_invalid", "data": data}
     if sc in (25, 26, 34): return {"ok": False, "blocked": True, "statusCode": sc, "msg": f"blocked: {DELETE_STATUS.get(sc, msg)}", "data": data}
-    return {"ok": False, "statusCode": sc, "msg": f"delete_fail: sc={sc} {msg}", "data": data}
-
-async def signup_account(phone: str, name: str, session: Dict) -> Dict:
-    url = f"{PROFILE_BASE_URL}/api/v3/app/signup"; h = _auth_headers(session); h["x-network-quality"] = "MODERATE"
-    payload = {"cloningSignalsData": CLONING_SIGNALS_DATA, "signUp": {"mobile": phone, "name": name}}
-    status, data = await _http_json("POST", url, headers=h, json_body=payload, timeout=20)
-    if status != 200: return {"ok": False, "msg": f"HTTP {status}"}
-    sc = _sc(data) if isinstance(data, dict) else -1
-    msg = str((data or {}).get("statusMessage", "")).lower()
-    if sc == 0:
-        inner = data.get("data") or {}
-        if isinstance(inner, dict):
-            for k in ("token", "tid", "sid"):
-                if inner.get(k): session[k] = inner[k]
-        _merge_session_tokens(session, data)
-        return {"ok": True, "raw": data}
-    if sc == 3 or "already exist" in msg: return {"ok": False, "msg": "ALREADY_EXIST", "raw": data}
-    return {"ok": False, "msg": str(data)[:120], "raw": data}
-
-def _ensure_token(session: Dict) -> Dict:
-    if not str(session.get("token") or "").strip() and session.get("tid"): session["token"] = session["tid"]
-    if not str(session.get("tid") or "").strip() and session.get("token"): session["tid"] = session["token"]
-    if not str(session.get("sid") or "").strip() and session.get("tid"):
-        sid_jwt = _decode_token_payload(str(session.get("tid") or "")).get("sid")
-        if sid_jwt: session["sid"] = str(sid_jwt)
-    uid = (session.get("userid") or session.get("customerId") or _fetch_user_id_from_jwt(str(session.get("tid") or "")) or _fetch_user_id_from_jwt(str(session.get("token") or "")))
-    if uid and str(uid).strip() not in ("", "0", "None", "null"):
-        session["userid"] = str(uid).strip(); session["customerId"] = str(uid).strip()
-    return session
+    return {"ok": False, "status
