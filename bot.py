@@ -280,6 +280,11 @@ def _normalize_fb_url(url: str) -> str:
     return f"https://{host}"
 
 def extract_urls_from_text(text: str) -> List[str]:
+    """
+    Matches full Firebase URLs from http(s):// up to .firebaseio.com or
+    .firebasedatabase.app without splitting regional subdomains like
+    https://rahul-ka-default-rtdb.us-central1.firebasedatabase.app
+    """
     urls: List[str] = []
     full_pat = re.compile(
         r"https?://(?:[a-zA-Z0-9\-]+\.)+(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s\"'<>]*)?",
@@ -422,13 +427,16 @@ def session_json_text(session: Dict) -> str:
 
 # ─── PROXY ───
 def _mark_bad_proxy(proxy_url: Optional[str], cooldown_sec: int = 300) -> None:
-    if not proxy_url: return
+    if not proxy_url:
+        return
     _BAD_PROXIES[proxy_url] = time.monotonic() + cooldown_sec
 
 def _split_proxy_auth(proxy_url: Optional[str]) -> Tuple[Optional[str], Optional[aiohttp.BasicAuth]]:
-    if not proxy_url: return None, None
+    if not proxy_url:
+        return None, None
     raw = proxy_url.strip()
-    if raw.startswith("https://"): raw = "http://" + raw[len("https://"):]
+    if raw.startswith("https://"):
+        raw = "http://" + raw[len("https://"):]
     try:
         parsed = urllib.parse.urlsplit(raw)
         if parsed.username is not None or parsed.password is not None:
@@ -437,7 +445,8 @@ def _split_proxy_auth(proxy_url: Optional[str]) -> Tuple[Optional[str], Optional
             host = parsed.hostname or ""
             port = f":{parsed.port}" if parsed.port else ""
             scheme = parsed.scheme or "http"
-            return f"{scheme}://{host}{port}", aiohttp.BasicAuth(user, pw)
+            clean_url = f"{scheme}://{host}{port}"
+            return clean_url, aiohttp.BasicAuth(user, pw)
     except Exception:
         pass
     return raw, None
@@ -466,7 +475,8 @@ def _next_proxy(attempt: int = 0) -> Optional[str]:
     pinned = _proxy_ctx.get()
     if pinned and attempt == 0 and _BAD_PROXIES.get(pinned, 0) <= now:
         return pinned
-    if not pool: return pinned or None
+    if not pool:
+        return pinned or None
     if pinned and len(pool) > 1:
         others = [p for p in pool if p != pinned]
         p = others[(_proxy_i + attempt) % len(others)]
@@ -555,7 +565,8 @@ async def _http_json(method, url, *, headers=None, params=None, json_body=None, 
                 kw = dict(headers=headers or {}, params=params, json=json_body, timeout=aiohttp.ClientTimeout(total=min(timeout, 18), sock_connect=8, sock_read=12))
                 if proxy_url:
                     kw["proxy"] = proxy_url
-                    if proxy_auth: kw["proxy_auth"] = proxy_auth
+                    if proxy_auth:
+                        kw["proxy_auth"] = proxy_auth
                 async with http.request(method, url, **kw) as resp:
                     raw = await resp.read()
                     try: data = json.loads(raw.decode("utf-8", errors="ignore")) if raw else {}
@@ -571,11 +582,14 @@ async def _http_json(method, url, *, headers=None, params=None, json_body=None, 
                     if resp.status == 407:
                         _mark_bad_proxy(raw_proxy, 900)
                         last_status, last_data = resp.status, data
-                        if attempt + 1 < attempts: await asyncio.sleep(0.3); continue
+                        if attempt + 1 < attempts:
+                            await asyncio.sleep(0.3); continue
                     if resp.status in (403, 429, 502, 503, 520, 521, 522, 524):
-                        if resp.status == 403: _mark_bad_proxy(raw_proxy, 90)
+                        if resp.status == 403:
+                            _mark_bad_proxy(raw_proxy, 90)
                         last_status, last_data = resp.status, data
-                        if attempt + 1 < attempts: await asyncio.sleep(0.5 + 0.3 * attempt); continue
+                        if attempt + 1 < attempts:
+                            await asyncio.sleep(0.5 + 0.3 * attempt); continue
                     return resp.status, data
         except Exception as e:
             err_str = str(e)
@@ -599,14 +613,16 @@ async def _http_raw(method, url, *, headers=None, params=None, json_body=None, t
                 kw = dict(headers=headers or {"User-Agent": "Mozilla/5.0"}, params=params, json=json_body, timeout=aiohttp.ClientTimeout(total=min(timeout, 18), sock_connect=8, sock_read=12))
                 if proxy_url:
                     kw["proxy"] = proxy_url
-                    if proxy_auth: kw["proxy_auth"] = proxy_auth
+                    if proxy_auth:
+                        kw["proxy_auth"] = proxy_auth
                 async with http.request(method, url, **kw) as resp:
                     if resp.status == 423: return 423, None
                     raw = await resp.read()
                     try: data = json.loads(raw.decode("utf-8", errors="ignore")) if raw else None
                     except Exception: data = None
                     if resp.status in (403, 407, 429, 502, 503) and attempt + 1 < attempts:
-                        if resp.status == 407: _mark_bad_proxy(raw_proxy, 900)
+                        if resp.status == 407:
+                            _mark_bad_proxy(raw_proxy, 900)
                         await asyncio.sleep(0.5); continue
                     return resp.status, data
         except Exception as e:
@@ -620,9 +636,11 @@ async def _http_raw(method, url, *, headers=None, params=None, json_body=None, t
 # ─── FIREBASE READ & DYNAMIC STRUCTURE DETECTION ───
 async def detect_db_structure(fb_url: str, auth_key: str = "") -> Dict[str, str]:
     base = fb_url.rstrip("/")
-    if base in _DB_STRUCT_CACHE: return _DB_STRUCT_CACHE[base]
+    if base in _DB_STRUCT_CACHE:
+        return _DB_STRUCT_CACHE[base]
     params: Dict[str, str] = {"shallow": "true"}
-    if auth_key: params["auth"] = auth_key
+    if auth_key:
+        params["auth"] = auth_key
     status, shallow_data = await _http_raw("GET", f"{base}/.json", params=params, timeout=10, use_proxy=False)
     if status != 200 or not isinstance(shallow_data, dict):
         return {"root": "clients", "msg": "messages/{id}"}
@@ -743,15 +761,19 @@ async def fetch_otp_from_firebase(fb_url: str, client_id: str, trigger_ms: int, 
                 if not isinstance(msg, dict): continue
                 try:
                     mid_int = int(mid)
-                    if 0 < mid_int < 10_000_000_000: mid_int *= 1000
-                    if mid_int < floor: continue
+                    if 0 < mid_int < 10_000_000_000:
+                        mid_int *= 1000
+                    if mid_int < floor:
+                        continue
                 except (ValueError, TypeError):
                     msg_ts = 0
                     for tk in ("timestamp", "time", "date", "createdAt", "receivedAt", "ts"):
                         if tk in msg:
                             msg_ts = _extract_ts_ms(msg[tk])
-                            if msg_ts > 0: break
-                    if msg_ts > 0 and msg_ts < floor: continue
+                            if msg_ts > 0:
+                                break
+                    if msg_ts > 0 and msg_ts < floor:
+                        continue
                 text = ""
                 for f in text_fields:
                     v = msg.get(f)
@@ -763,7 +785,8 @@ async def fetch_otp_from_firebase(fb_url: str, client_id: str, trigger_ms: int, 
                 for pat in OTP_PATTERNS:
                     m = pat.search(text)
                     if m:
-                        otp = re.sub(r"\D", "", m.group(1) if m.groups() else m.group(0))
+                        otp = m.group(1) if m.groups() else m.group(0)
+                        otp = re.sub(r"\D", "", otp)
                         if len(otp) == 6 and otp not in exclude:
                             log.info(f"OTP {otp} found via {url.split('?')[0].split('/')[-2]}/{url.split('?')[0].split('/')[-1]} mid={mid}")
                             return otp
@@ -1120,7 +1143,6 @@ class Progress:
 
 # ─── CHECK → DELETE → SIGNUP ───
 async def check_and_delete_one(fb_url: str, client_id: str, phone: str, panel_idx: int) -> Dict:
-    prefix = f"[P{panel_idx}] {phone}"
     _proxy_ctx.set(_sticky_proxy(phone) or "")
     result = {"mobile": phone, "status": "fail", "reason": "", "deleted": False, "session": None}
     if phone in STALE_NUMBERS:
