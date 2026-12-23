@@ -978,17 +978,46 @@ async def _push_json(bot, chat_id: int, phone: str, txt: str) -> str:
     except Exception as e: log.warning(f"send json {phone}: {e}")
     return path
 
+async def _add_firebase_from_text(txt: str) -> str:
+    added, errors = [], []
+    for pl in _collect_panels_from_text(txt):
+        try:
+            url = _normalize_fb_url(pl)
+            add_firebase_url(url)
+            added.append(url)
+        except Exception as e:
+            errors.append(f"{pl}: {e}")
+    if not added:
+        for c in re.split(r"[\s,]+", txt):
+            c = c.strip()
+            if not c: continue
+            try:
+                url = _normalize_fb_url(c)
+                add_firebase_url(url)
+                added.append(url)
+            except ValueError as e:
+                errors.append(f"{c}: {e}")
+    added = list(dict.fromkeys(added))
+    msg = (["✅ *Added:*"] + [f"• `{_short(u)}`" for u in added] if added else []) + (["\n❌ *Skipped:*"] + [f"• {e}" for e in errors] if errors else []) + [f"\n🔥 Total saved: *{len(load_firebase_urls())}*"]
+    return "\n".join(msg)
+
 async def process_panel(fb_url: str, panel_idx: int, total_panels: int, bot, chat_id: int) -> Dict[str, int]:
     counts = {"checked": 0, "deleted": 0, "signed_up": 0, "failed": 0, "stale": 0}
+    short_fb = _short(fb_url)
     clients = await fetch_clients(fb_url)
-    if not clients: return counts
+    if not clients:
+        await _send_long_bot(bot, chat_id, f"📱 *Panel {panel_idx}/{total_panels}* (`{short_fb}`)\n• No online devices found.")
+        return counts
     devs: List[Dict] = []
     for c in clients:
         phone = c.get("phone")
         if not phone or phone == "-": phone = await fetch_phone_from_messages(fb_url, c["id"])
         clean = _clean_phone(phone) if phone else None
         if clean: devs.append({"client_id": c["id"], "phone": clean, "fb_url": fb_url})
-    if not devs: return counts
+    if not devs:
+        await _send_long_bot(bot, chat_id, f"📱 *Panel {panel_idx}/{total_panels}* (`{short_fb}`)\n• Online devices: *{len(clients)}*\n• Valid phone numbers: *0*")
+        return counts
+    await _send_long_bot(bot, chat_id, f"📱 *Panel {panel_idx}/{total_panels}* (`{short_fb}`)\n• Online devices: *{len(clients)}*\n• Valid numbers found: *{len(devs)}*\n• Checking numbers: `{', '.join(d['phone'] for d in devs[:20])}`")
     sem = asyncio.Semaphore(max(1, SEND_CONCURRENCY))
     async def _check(dev):
         async with sem:
@@ -996,14 +1025,21 @@ async def process_panel(fb_url: str, panel_idx: int, total_panels: int, bot, cha
             except Exception as exc: return {"mobile": dev["phone"], "status": "fail", "reason": f"exc:{str(exc)[:60]}", "deleted": False, "session": None}
     check_results = await asyncio.gather(*(_check(d) for d in devs))
     survivors = []
+    check_lines = [f"📊 *Panel {panel_idx}/{total_panels} (`{short_fb}`) Check Results*"]
     for r in check_results:
         counts["checked"] += 1
-        if r.get("reason") == "stale_blacklist": counts["stale"] += 1
+        ph = r.get("mobile", "?")
+        rsn = r.get("reason") or ("deleted" if r.get("deleted") else "ok")
+        if rsn == "stale_blacklist": counts["stale"] += 1
         if r.get("status") == "success":
             if r.get("deleted"): counts["deleted"] += 1
             survivors.append(r)
-        else: counts["failed"] += 1
-    await _send_long_bot(bot, chat_id, f"📊 Panel {panel_idx}/{total_panels} check done\n   checked: {counts['checked']} | deleted: {counts['deleted']} | fail: {counts['failed']}")
+            check_lines.append(f"• `{ph}` — ✅ {rsn}")
+        else:
+            counts["failed"] += 1
+            check_lines.append(f"• `{ph}` — ❌ {rsn}")
+    check_lines.append(f"\nChecked: *{counts['checked']}* | Deleted: *{counts['deleted']}* | Fail: *{counts['failed']}* | Stale: *{counts['stale']}*")
+    await _send_long_bot(bot, chat_id, "\n".join(check_lines))
     if not survivors: return counts
     async def _signup(r):
         async with sem:
@@ -1013,19 +1049,25 @@ async def process_panel(fb_url: str, panel_idx: int, total_panels: int, bot, cha
             except Exception as exc: return {"mobile": r["mobile"], "status": "fail", "reason": f"exc:{str(exc)[:60]}", "session": None}
     signup_results = await asyncio.gather(*(_signup(r) for r in survivors))
     newly_created: List[str] = []
+    signup_lines = [f"🧾 *Panel {panel_idx}/{total_panels} (`{short_fb}`) Signup Results*"]
     for sr in signup_results:
+        ph = sr.get("mobile", "?")
         if sr.get("status") in ("success", "partial"):
             counts["signed_up"] += 1; sess = sr.get("session") or {}
+            signup_lines.append(f"• `{ph}` — ✅ {sr.get('status')}")
             if sess:
                 canon = canonical_session(sess)
-                if not canon["mobile"]: canon["mobile"] = sr.get("mobile", "")
+                if not canon["mobile"]: canon["mobile"] = ph
                 active_sessions[canon["mobile"]] = canon
                 try: await _push_json(bot, chat_id, canon["mobile"], session_json_text(canon))
                 except Exception: pass
                 if canon["mobile"]:
                     clear_limit_hit(canon["mobile"]); newly_created.append(canon["mobile"])
                     if canon["mobile"] not in locked_phones: locked_phones.append(canon["mobile"]); save_locked_phones()
-        else: counts["failed"] += 1
+        else:
+            counts["failed"] += 1
+            signup_lines.append(f"• `{ph}` — ❌ {sr.get('reason') or 'signup_fail'}")
+    await _send_long_bot(bot, chat_id, "\n".join(signup_lines))
     if newly_created:
         await run_auto_lock_cycle(bot, chat_id, list(dict.fromkeys(newly_created)), hits_per_phone=3, label="Post-JSON 3x OTP Lock")
     return counts
@@ -1043,7 +1085,7 @@ async def run_batch(app: Application, chat_id: int):
         progress = Progress(app.bot, chat_id); await progress.start("🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n🔄 Starting…")
         for i, fb_url in enumerate(fb_urls, 1):
             if batch_stop_requested: break
-            await progress.update(f"🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n📱 Panel {i}/{len(fb_urls)}\n   checked: {batch_snapshot['checked']}\n   deleted: {batch_snapshot['deleted']}\n   signed_up: {batch_snapshot['signed_up']}\n   failed: {batch_snapshot['failed']}\n   stale: {batch_snapshot['stale']}", force=True)
+            await progress.update(f"🔥 *FIREBASE LIVE*\n━━━━━━━━━━━━━━━━\n📱 Panel {i}/{len(fb_urls)} (`{_short(fb_url)}`)\n   checked: {batch_snapshot['checked']}\n   deleted: {batch_snapshot['deleted']}\n   signed_up: {batch_snapshot['signed_up']}\n   failed: {batch_snapshot['failed']}\n   stale: {batch_snapshot['stale']}", force=True)
             try: c = await process_panel(fb_url, i, len(fb_urls), app.bot, chat_id)
             except Exception as exc: log.exception(f"panel {i} crashed: {exc}"); c = {}
             for k in batch_snapshot: batch_snapshot[k] += int(c.get(k, 0) or 0)
@@ -1096,6 +1138,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_approved(uid): await update.message.reply_text("🚫 *Access Denied.*", parse_mode="Markdown"); return
     text = (update.message.text or "").strip()
     if text != "📄 Convert to TXT": context.user_data.pop("awaiting_txt_convert", None)
+    if text != "➕ Add Firebase": context.user_data.pop("awaiting_fb_add", None)
     if text == "⏰ Schedule":
         sch_line = f"`{schedule_target_dt.strftime('%Y-%m-%d %H:%M')}`" if schedule_target_dt else "_none_"
         await update.message.reply_text(f"⏰ *Schedule & Automation*\nScheduled target: {sch_line}\n3h Auto-Lock & Retry: *{'ON' if automation_enabled else 'OFF'}*\nTracked numbers: *{len(locked_phones)}* · Limit Hits: *{len(limit_hits)}*\n\nChoose day or toggle automation:", parse_mode="Markdown", reply_markup=schedule_keyboard()); return
@@ -1103,7 +1146,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.clear(); context.user_data["awaiting_txt_convert"] = True
         await update.message.reply_text("📄 *Convert Any File to .TXT*\n━━━━━━━━━━━━━━━━━━━━━━\nकोई भी फाइल (JSON, CSV, LOG, PY, HTML आदि) यहाँ भेजें — मैं उसे `.txt` में बदल कर वापस भेज दूँगा।\n\nबाहर निकलने के लिए `/cancel` भेजें या कोई दूसरा बटन दबाएँ।", parse_mode="Markdown", reply_markup=main_keyboard(uid)); return
     if text == "🛠 Admin Panel": await admin_cmd(update, context); return
-    if text == "➕ Add Firebase": await update.message.reply_text("➕ Send Realtime DB URL(s) — space/newline separated.\nAny format works: `myproject`, `https://x.firebaseio.com`, region URLs, or sref links.", parse_mode="Markdown"); context.user_data["awaiting_fb_add"] = True; return
+    if text == "➕ Add Firebase":
+        context.user_data["awaiting_fb_add"] = True
+        await update.message.reply_text("➕ Send Realtime DB URL(s) — space/newline separated, *or upload any file* (`.txt`, `.json`, `.csv`, etc.).\nAny format works: `myproject`, `https://x.firebaseio.com`, region URLs, or sref links.", parse_mode="Markdown"); return
     if text == "📋 List Firebase":
         urls = load_firebase_urls()
         if not urls: await update.message.reply_text("📋 None configured."); return
@@ -1146,10 +1191,28 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private": return
     chat_id = update.effective_chat.id; uid = update.effective_user.id if update.effective_user else chat_id
     if not is_approved(uid): await update.message.reply_text("🚫 *Access Denied.*", parse_mode="Markdown"); return
-    if not context.user_data.get("awaiting_txt_convert"): await update.message.reply_text("ℹ️ किसी भी फाइल को `.txt` में बदलने के लिए पहले *📄 Convert to TXT* बटन दबाएँ।", parse_mode="Markdown", reply_markup=main_keyboard(uid)); return
     doc = update.message.document
     if not doc: return
-    orig_name = doc.file_name or f"file_{int(time.time())}"; txt_filename = f"{os.path.splitext(orig_name)[0]}.txt"
+    orig_name = doc.file_name or f"file_{int(time.time())}"
+
+    if context.user_data.get("awaiting_fb_add"):
+        context.user_data["awaiting_fb_add"] = False
+        status_msg = await update.message.reply_text(f"⏳ `{orig_name}` से Firebase links निकाले जा रहे हैं...", parse_mode="Markdown")
+        try:
+            raw_bytes = await (await context.bot.get_file(doc.file_id)).download_as_bytearray()
+            try: decoded_text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError: decoded_text = raw_bytes.decode("latin-1", errors="replace")
+            report = await _add_firebase_from_text(decoded_text)
+            await status_msg.delete()
+            await _send_long_msg(update.message, f"📄 File: `{orig_name}`\n\n{report}", reply_markup=main_keyboard(uid))
+        except Exception as e:
+            await status_msg.edit_text(f"❌ फ़ाइल पढ़ने में समस्या आई: `{e}`", parse_mode="Markdown")
+        return
+
+    if not context.user_data.get("awaiting_txt_convert"):
+        await update.message.reply_text("ℹ️ किसी भी फाइल को `.txt` में बदलने के लिए पहले *📄 Convert to TXT* बटन दबाएँ — या Firebase links निकालने के लिए *➕ Add Firebase* दबाकर फ़ाइल भेजें।", parse_mode="Markdown", reply_markup=main_keyboard(uid)); return
+
+    txt_filename = f"{os.path.splitext(orig_name)[0]}.txt"
     status_msg = await update.message.reply_text(f"⏳ `{orig_name}` को `.txt` में कन्वर्ट किया जा रहा है...", parse_mode="Markdown")
     try:
         raw_bytes = await (await context.bot.get_file(doc.file_id)).download_as_bytearray()
@@ -1214,18 +1277,9 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bio.seek(0); bio.name = f"{uid}_{qty}.zip"
         await update.message.reply_document(document=bio, filename=bio.name, caption=f"Withdrew {qty}. Left {len(ready_json_files())}."); return
     if context.user_data.get("awaiting_fb_add"):
-        context.user_data["awaiting_fb_add"] = False; added, errors = [], []
-        for pl in _collect_panels_from_text(txt):
-            try: add_firebase_url(pl); added.append(_normalize_fb_url(pl))
-            except Exception: pass
-        if not added:
-            for c in re.split(r"[\s,]+", txt):
-                c = c.strip()
-                if not c: continue
-                try: url = _normalize_fb_url(c); add_firebase_url(url); added.append(url)
-                except ValueError as e: errors.append(f"{c}: {e}")
-        msg = (["✅ *Added:*"] + [f"• `{_short(u)}`" for u in added] if added else []) + (["\n❌ *Skipped:*"] + [f"• {e}" for e in errors] if errors else []) + [f"\n🔥 Total saved: *{len(load_firebase_urls())}*"]
-        await _send_long_msg(update.message, "\n".join(msg), reply_markup=main_keyboard(uid)); return
+        context.user_data["awaiting_fb_add"] = False
+        report = await _add_firebase_from_text(txt)
+        await _send_long_msg(update.message, report, reply_markup=main_keyboard(uid)); return
     manual = context.user_data.get("manual")
     if manual:
         step = manual.get("step")
