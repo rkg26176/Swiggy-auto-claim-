@@ -1,1 +1,1 @@
-worker: python swiggy_bot.py
+worker: python bot.py
