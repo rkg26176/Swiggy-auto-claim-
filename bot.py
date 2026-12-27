@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swiggy Auto Bot v5.2 — Merged Single-File Edition (No Schedule + Isolated Storage + Auto-Lock/Limit-Hits + Admin/Broadcast + Full Logs)."""
+"""Swiggy Auto Bot v5.2 — Single-File Edition (No Schedule + No 3h Auto-Lock + Isolated Storage + Admin/Broadcast + Full Logs)."""
 from __future__ import annotations
 
 import asyncio
@@ -48,7 +48,6 @@ USERS_FILE = os.path.join(_BASE_DIR, "bot_users.json")
 ADMINS_FILE = os.path.join(_BASE_DIR, "admins.json")
 STALE_FILE = os.path.join(_BASE_DIR, "stale_numbers.json")
 PROXIES_FILE = os.path.join(_BASE_DIR, "proxies.json")
-LOCKED_FILE = os.path.join(_BASE_DIR, "locked_phones.json")
 LIMIT_HITS_FILE = os.path.join(_BASE_DIR, "limit_hits.json")
 
 USER_DATA_ROOT = os.path.join(_BASE_DIR, "user_isolated_data")
@@ -79,7 +78,6 @@ for noisy in ("httpx", "telegram", "aiohttp", "telegram.ext"):
 log = logging.getLogger("swiggy.bot")
 
 MAX_MSG = 3800
-LOCK_INTERVAL_SEC = 3 * 3600
 
 LIMIT_ERROR_MARKERS = (
     "too many otp requests",
@@ -120,10 +118,7 @@ user_batch_snapshots: Dict[int, Dict[str, Any]] = {}
 user_active_sessions: Dict[int, Dict[str, Dict]] = {}
 
 bot_users: Dict[int, Dict] = {}
-locked_phones: List[str] = []
 limit_hits: Dict[str, Dict[str, Any]] = {}
-automation_enabled = True
-lock_loop_task: Optional[asyncio.Task] = None
 
 _proxy_i = 0
 _proxy_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("swiggy_proxy", default="")
@@ -182,22 +177,6 @@ def save_admins() -> None:
         _atomic_json_dump(ADMINS_FILE, sorted(ADMIN_IDS))
     except Exception as e:
         log.warning(f"save admins: {e}")
-
-def load_locked_phones() -> None:
-    global locked_phones
-    if os.path.isfile(LOCKED_FILE):
-        try:
-            with open(LOCKED_FILE, encoding="utf-8") as f:
-                raw = json.load(f) or []
-            locked_phones = list(dict.fromkeys(str(x) for x in raw if x))
-        except Exception:
-            locked_phones = []
-
-def save_locked_phones() -> None:
-    try:
-        _atomic_json_dump(LOCKED_FILE, list(dict.fromkeys(locked_phones)))
-    except Exception as e:
-        log.warning(f"save locked: {e}")
 
 def load_limit_hits() -> None:
     global limit_hits
@@ -1164,90 +1143,6 @@ class Progress:
         except Exception:
             await _send_long_bot(self.bot, self.chat_id, text)
 
-# ─── AUTO-LOCK & LIMIT-HIT RETRY ───
-async def trigger_otp_lock_once(uid: int, phone: str, max_hits: int = 3) -> Dict[str, Any]:
-    pool_tok = _proxy_pool_ctx.set(u_proxy_list(uid))
-    pin_tok = _proxy_ctx.set(u_sticky_proxy(uid, phone) or "")
-    sent, last_msg = 0, ""
-    try:
-        for _ in range(max_hits):
-            try:
-                res = await request_otp(phone)
-            except Exception as exc:
-                last_msg = str(exc)[:80]
-                break
-            if res.get("ok"):
-                sent += 1
-                await asyncio.sleep(1.5)
-            else:
-                last_msg = str(res.get("msg") or "error")
-                break
-    finally:
-        _proxy_ctx.reset(pin_tok)
-        _proxy_pool_ctx.reset(pool_tok)
-    return {"phone": phone, "sent": sent, "last_msg": last_msg}
-
-async def run_auto_lock_cycle(bot, uid: int, chat_id: int, phones: List[str], hits_per_phone: int = 10, label: str = "3h Auto-Lock") -> None:
-    if not phones:
-        return
-    report = [f"🔒 *{label} Report*"]
-    for ph in phones:
-        r = await trigger_otp_lock_once(uid, ph, max_hits=hits_per_phone)
-        status = f"sent {r['sent']}x" + (f" (stopped: `{r['last_msg'][:40]}`)" if r["last_msg"] else "")
-        report.append(f"• `{ph}` — {status}")
-    await _send_long_bot(bot, chat_id, "\n".join(report))
-
-async def retry_limit_hit_numbers(bot, uid: int, chat_id: int) -> None:
-    if not limit_hits:
-        return
-    sem = asyncio.Semaphore(max(1, SEND_CONCURRENCY))
-    snapshot = list(limit_hits.items())
-
-    async def _one(phone: str, info: Dict[str, Any]) -> None:
-        fb_url = info.get("fb_url", "")
-        cid = info.get("client_id", "")
-        if not fb_url or not cid:
-            return
-        async with sem:
-            res = await check_and_delete_one(uid, fb_url, cid, phone, 0)
-            if res.get("status") == "success":
-                sr = await signup_one(uid, fb_url, cid, phone, 0, res.get("deleted", False))
-                if sr.get("status") in ("success", "partial"):
-                    sess = sr.get("session") or {}
-                    canon = canonical_session(sess)
-                    if not canon["mobile"]:
-                        canon["mobile"] = phone
-                    user_active_sessions.setdefault(uid, {})[canon["mobile"]] = canon
-                    await _push_json(bot, uid, chat_id, canon["mobile"], session_json_text(canon))
-                    clear_limit_hit(phone)
-                    if canon["mobile"] not in locked_phones:
-                        locked_phones.append(canon["mobile"])
-                        save_locked_phones()
-            else:
-                reason = str(res.get("reason") or "")
-                if is_limit_error(reason):
-                    record_limit_hit(phone, fb_url, cid, reason)
-
-    await asyncio.gather(*(_one(ph, inf) for ph, inf in snapshot))
-
-async def auto_lock_loop_runner(app: Application, uid: int, chat_id: int) -> None:
-    try:
-        while True:
-            await asyncio.sleep(LOCK_INTERVAL_SEC)
-            if not automation_enabled:
-                continue
-            if locked_phones:
-                await run_auto_lock_cycle(app.bot, uid, chat_id, list(dict.fromkeys(locked_phones)), hits_per_phone=10, label="3h Auto-Lock Cycle")
-            if limit_hits:
-                await retry_limit_hit_numbers(app.bot, uid, chat_id)
-    except asyncio.CancelledError:
-        raise
-
-def ensure_auto_lock_loop(app: Application, uid: int, chat_id: int) -> None:
-    global lock_loop_task
-    if automation_enabled and (lock_loop_task is None or lock_loop_task.done()):
-        lock_loop_task = asyncio.create_task(auto_lock_loop_runner(app, uid, chat_id))
-
 # ─── CHECK → DELETE → SIGNUP → PANEL ───
 async def check_and_delete_one(uid: int, fb_url: str, client_id: str, phone: str, panel_idx: int) -> Dict:
     pool_tok = _proxy_pool_ctx.set(u_proxy_list(uid))
@@ -1442,7 +1337,6 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
 
     signup_results = await asyncio.gather(*(_signup(r) for r in survivors))
     usess = user_active_sessions.setdefault(uid, {})
-    newly_created: List[str] = []
     signup_lines = [f"🧾 Panel {panel_idx}/{total_panels} (`{short_fb}`) Signup Results"]
     for sr in signup_results:
         ph = sr.get("mobile", "?")
@@ -1457,16 +1351,10 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
             await _push_json(bot, uid, chat_id, canon["mobile"], session_json_text(canon))
             if canon["mobile"]:
                 clear_limit_hit(canon["mobile"])
-                newly_created.append(canon["mobile"])
-                if canon["mobile"] not in locked_phones:
-                    locked_phones.append(canon["mobile"])
-                    save_locked_phones()
         else:
             counts["failed"] += 1
             signup_lines.append(f"• `{ph}` — ❌ {sr.get('reason') or 'signup_fail'}")
     await _send_long_bot(bot, chat_id, "\n".join(signup_lines))
-    if newly_created and automation_enabled:
-        await run_auto_lock_cycle(bot, uid, chat_id, list(dict.fromkeys(newly_created)), hits_per_phone=3, label="Post-JSON 3x OTP Lock")
     return counts
 
 async def run_batch(app: Application, uid: int, chat_id: int, start_panel: int = 1) -> None:
@@ -1535,8 +1423,6 @@ async def run_batch(app: Application, uid: int, chat_id: int, start_panel: int =
                 caption=f"🗑 Auto-removed {len(dead_fb_urls)} Firebase panel(s) with 0 valid numbers.",
                 reply_markup=main_keyboard(uid),
             )
-        if locked_phones or limit_hits:
-            ensure_auto_lock_loop(app, uid, chat_id)
     except asyncio.CancelledError:
         if progress:
             await progress.finish("🛑 Batch cancelled.")
@@ -1566,7 +1452,6 @@ def admin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Broadcast", callback_data="adm:broadcast"), InlineKeyboardButton("👥 Authorized Users", callback_data="adm:users")],
         [InlineKeyboardButton(f"⏳ Limit Hits ({len(limit_hits)})", callback_data="adm:limits")],
-        [InlineKeyboardButton("🟢 Auto-Lock: ON" if automation_enabled else "🔴 Auto-Lock: OFF", callback_data="adm:toggle_auto")],
         [InlineKeyboardButton("🔥 Clear My Firebase URLs", callback_data="adm:clear_fb")],
         [InlineKeyboardButton("◀️ Close", callback_data="adm:close")],
     ])
@@ -1636,7 +1521,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         extra_users = [u for u in bot_users if u not in ADMIN_IDS and is_approved(u)]
         await update.message.reply_text(
-            f"🛠 *Admin Panel*\nAdmins: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\nAuthorized Users: *{len(extra_users)}*\nAuto-Lock: *{'ON' if automation_enabled else 'OFF'}*",
+            f"🛠 *Admin Panel*\nAdmins: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\nAuthorized Users: *{len(extra_users)}*",
             parse_mode="Markdown",
             reply_markup=admin_keyboard(),
         )
@@ -1701,7 +1586,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines = [
             "📊 *Status*",
             f"Running    : *{'Yes' if user_batch_running.get(uid) else 'No'}*",
-            f"Auto-Lock  : *{'ON' if automation_enabled else 'OFF'}* ({len(locked_phones)} nums)",
             f"Limit Hits : *{len(limit_hits)}*",
             f"FBs        : *{len(urls)}*",
             f"Sessions   : *{len(usess)}*",
@@ -1942,7 +1826,6 @@ async def proxy_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_edit(q, f"{'🗑 Removed' if ok else '❌'}: `{mask_proxy(msg)}`")
 
 async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global automation_enabled, lock_loop_task
     q = update.callback_query
     uid = q.from_user.id if q.from_user else 0
     if not is_admin(uid):
@@ -1965,13 +1848,6 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         limit_hits.clear()
         save_limit_hits()
         await _safe_edit(q, "🧹 Cleared.", reply_markup=admin_keyboard())
-    elif data == "adm:toggle_auto":
-        automation_enabled = not automation_enabled
-        if automation_enabled:
-            ensure_auto_lock_loop(context.application, uid, q.message.chat.id)
-        elif lock_loop_task and not lock_loop_task.done():
-            lock_loop_task.cancel()
-        await _safe_edit(q, f"Auto-Lock: *{'ON' if automation_enabled else 'OFF'}*", reply_markup=admin_keyboard())
     elif data == "adm:users":
         extra = [(u, r) for u, r in sorted(bot_users.items()) if u not in ADMIN_IDS and is_approved(u)]
         if not extra:
@@ -1990,7 +1866,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         extra_users = [u for u in bot_users if u not in ADMIN_IDS and is_approved(u)]
         await _safe_edit(
             q,
-            f"🛠 *Admin Panel*\nAdmins: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\nAuthorized Users: *{len(extra_users)}*\nAuto-Lock: *{'ON' if automation_enabled else 'OFF'}*",
+            f"🛠 *Admin Panel*\nAdmins: `{', '.join(str(a) for a in sorted(ADMIN_IDS))}`\nAuthorized Users: *{len(extra_users)}*",
             reply_markup=admin_keyboard(),
         )
 
@@ -2000,7 +1876,6 @@ async def _post_init(app: Application):
 def main():
     load_admins()
     load_bot_users()
-    load_locked_phones()
     load_limit_hits()
 
     app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
@@ -2021,7 +1896,7 @@ def main():
     app.add_handler(CallbackQueryHandler(fb_del_callback, pattern=r"^fb_del"))
     app.add_handler(CallbackQueryHandler(proxy_callback, pattern=r"^px:"))
     app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:"))
-    log.info(f"🌐 v5.2 (no schedule) ready · admins={sorted(ADMIN_IDS)} · name={SIGNUP_NAME}")
+    log.info(f"🌐 v5.2 (no schedule, no auto-lock) ready · admins={sorted(ADMIN_IDS)} · name={SIGNUP_NAME}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
