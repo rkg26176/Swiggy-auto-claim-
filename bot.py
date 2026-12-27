@@ -57,8 +57,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise SystemExit("Set BOT_TOKEN environment variable")
 
-ADMIN_IDS: Set[int] = {
-    int(x) for x in os.getenv("ADMIN_IDS", "8053042225").split(",") if x.strip().isdigit()
+DEFAULT_ADMIN_IDS: Set[int] = {8053042225, 888549884, 8845900100}
+ADMIN_IDS: Set[int] = set(DEFAULT_ADMIN_IDS) | {
+    int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()
 }
 SIGNUP_NAME = os.getenv("SIGNUP_NAME", "GBX").strip() or "GBX"
 SEND_CONCURRENCY = int(os.getenv("SEND_CONCURRENCY", "4"))
@@ -162,6 +163,7 @@ def _uid_withdrawn_dir(uid: int) -> str:
     return d
 
 def load_admins() -> None:
+    ADMIN_IDS.update(DEFAULT_ADMIN_IDS)
     if os.path.isfile(ADMINS_FILE):
         try:
             with open(ADMINS_FILE, encoding="utf-8") as f:
@@ -174,7 +176,7 @@ def load_admins() -> None:
 
 def save_admins() -> None:
     try:
-        _atomic_json_dump(ADMINS_FILE, sorted(ADMIN_IDS))
+        _atomic_json_dump(ADMINS_FILE, sorted(ADMIN_IDS | DEFAULT_ADMIN_IDS))
     except Exception as e:
         log.warning(f"save admins: {e}")
 
@@ -234,7 +236,7 @@ def save_bot_users() -> None:
         log.warning(f"save users: {e}")
 
 def is_admin(uid: int) -> bool:
-    return uid in ADMIN_IDS
+    return uid in ADMIN_IDS or uid in DEFAULT_ADMIN_IDS
 
 def is_approved(uid: int) -> bool:
     if is_admin(uid):
@@ -1693,7 +1695,7 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get("awaiting_broadcast") and is_admin(uid):
         context.user_data.pop("awaiting_broadcast", None)
         ok_cnt = fail_cnt = 0
-        for tid in set(ADMIN_IDS) | set(bot_users.keys()):
+        for tid in set(ADMIN_IDS) | DEFAULT_ADMIN_IDS | set(bot_users.keys()):
             try:
                 await context.bot.send_message(chat_id=tid, text=txt)
                 ok_cnt += 1
