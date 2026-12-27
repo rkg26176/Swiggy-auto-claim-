@@ -242,13 +242,7 @@ def _normalize_fb_url(url: str) -> str:
     return f"https://{host}"
 
 def extract_urls_from_text(text: str) -> List[str]:
-    """
-    Matches full Firebase URLs from http(s):// up to .firebaseio.com or
-    .firebasedatabase.app without splitting regional subdomains like
-    https://rahul-ka-default-rtdb.us-central1.firebasedatabase.app
-    """
     urls: List[str] = []
-    # First capture full http(s) URLs strictly end-to-end
     full_pat = re.compile(
         r"https?://(?:[a-zA-Z0-9\-]+\.)+(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s\"'<>]*)?",
         re.IGNORECASE,
@@ -259,11 +253,9 @@ def extract_urls_from_text(text: str) -> List[str]:
         if not u.endswith("/"):
             u += "/"
         urls.append(u)
-        # Mask matched span so secondary bare-domain regex cannot re-match a suffix
         start, end = m.span()
         masked_text = masked_text[:start] + (" " * (end - start)) + masked_text[end:]
 
-    # Capture bare domains (without http/https) only from unmatched text
     bare_pat = re.compile(
         r"\b(?:[a-zA-Z0-9\-]+\.)+(?:firebaseio\.com|firebasedatabase\.app)(?:/[^\s\"'<>]*)?",
         re.IGNORECASE,
@@ -275,7 +267,6 @@ def extract_urls_from_text(text: str) -> List[str]:
             u += "/"
         urls.append(u)
 
-    # Capture ?s= encoded panel links
     sref_pat = re.compile(r"https?://[^\s]+\?s=[A-Za-z0-9+/=%]+")
     for m in sref_pat.findall(text):
         u = m.strip().rstrip(".,;:!?)$'\"")
@@ -309,7 +300,7 @@ def _decode_token_payload(jwt_str: str) -> Dict[str, Any]:
     try:
         chunks = str(jwt_str or "").strip().split(".")
         if len(chunks) < 2: return {}
-        pad = chunks[1] + "=" * (4 - len(chunks[1]) % 4)
+        pad = chunks[1] + "=" * ((4 - len(chunks[1]) % 4) % 4)
         return json.loads(base64.urlsafe_b64decode(pad.encode("utf-8")).decode("utf-8", errors="ignore"))
     except Exception: return {}
 
@@ -470,14 +461,16 @@ def _normalize_proxy(line: str) -> Optional[str]:
 
 def _save_proxy_file(items: List[str]) -> None:
     try:
-        with open(PROXIES_FILE, "w") as f: json.dump({"proxies": list(items)}, f, indent=2)
-    except Exception as e: log.warning(f"save proxies: {e}")
+        with open(PROXIES_FILE, "w", encoding="utf-8") as f:
+            json.dump({"proxies": list(items)}, f, indent=2)
+    except Exception as e:
+        log.warning(f"save proxies: {e}")
 
 def load_proxies_into_memory() -> List[str]:
     items: List[str] = []; file_loaded = False
     if os.path.isfile(PROXIES_FILE):
         try:
-            with open(PROXIES_FILE) as f: data = json.load(f)
+            with open(PROXIES_FILE, encoding="utf-8") as f: data = json.load(f)
             if isinstance(data, list): items.extend(str(x) for x in data if x); file_loaded = True
             elif isinstance(data, dict) and "proxies" in data: items.extend(str(x) for x in data["proxies"] if x); file_loaded = True
         except Exception: pass
@@ -881,4 +874,34 @@ async def confirm_delete(session: Dict, otp: str) -> Dict:
     if sc == 29: return {"ok": False, "statusCode": 29, "msg": "invalid_otp", "data": data}
     if sc == 999: return {"ok": False, "statusCode": 999, "msg": "session_invalid", "data": data}
     if sc in (25, 26, 34): return {"ok": False, "blocked": True, "statusCode": sc, "msg": f"blocked: {DELETE_STATUS.get(sc, msg)}", "data": data}
-    return {"ok": False, "status
+    return {"ok": False, "statusCode": sc, "msg": f"delete_fail: sc={sc} {msg}", "data": data}
+
+async def signup_account(phone: str, name: str, session: Dict) -> Dict:
+    h = _auth_headers(session); h["x-network-quality"] = "MODERATE"
+    status, data = await _http_json(
+        "POST",
+        f"{PROFILE_BASE_URL}/api/v3/app/signup",
+        headers=h,
+        json_body={"cloningSignalsData": CLONING_SIGNALS_DATA, "signUp": {"mobile": phone, "name": name}},
+        timeout=20,
+    )
+    if not isinstance(data, dict): data = {}
+    _merge_session_tokens(session, data)
+    if status != 200: return {"ok": False, "msg": f"HTTP {status}", "raw": data}
+    sc = _sc(data); msg = str(data.get("statusMessage", "")).lower()
+    if sc == 0: return {"ok": True, "raw": data}
+    if sc == 3 or "already exist" in msg: return {"ok": False, "msg": "ALREADY_EXIST", "raw": data}
+    return {"ok": False, "msg": str(data)[:120], "raw": data}
+
+def _ensure_token(session: Dict) -> Dict:
+    if not str(session.get("token") or "").strip() and session.get("tid"): session["token"] = session["tid"]
+    if not str(session.get("tid") or "").strip() and session.get("token"): session["tid"] = session["token"]
+    uid = (
+        session.get("userid")
+        or session.get("customerId")
+        or _fetch_user_id_from_jwt(str(session.get("tid") or ""))
+        or _fetch_user_id_from_jwt(str(session.get("token") or ""))
+    )
+    if uid and str(uid).strip() not in ("", "0", "None", "null"):
+        session["userid"] = session["customerId"] = str(uid).strip()
+    return session
