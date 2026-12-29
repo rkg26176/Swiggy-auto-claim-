@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swiggy Auto Bot v5.2 — Single-File Edition (Fixed JSON Format + Isolated Storage + Admin/Broadcast)."""
+"""Swiggy Auto Bot v5.2 — Single-File Edition (Fixed: Headers, 407 Proxy Skip, JSON Format, CustomerId Guard, Isolated Storage)."""
 from __future__ import annotations
 
 import asyncio
@@ -122,6 +122,7 @@ bot_users: Dict[int, Dict] = {}
 limit_hits: Dict[str, Dict[str, Any]] = {}
 
 _proxy_i = 0
+_BAD_PROXIES: Set[str] = set()
 _proxy_ctx: contextvars.ContextVar[str] = contextvars.ContextVar("swiggy_proxy", default="")
 _proxy_pool_ctx: contextvars.ContextVar[List[str]] = contextvars.ContextVar("swiggy_proxy_pool", default=[])
 _jar_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar("swiggy_jar", default=None)
@@ -622,6 +623,38 @@ def _fetch_user_id_from_jwt(jwt_str: str) -> Optional[str]:
             return str(val).strip()
     return None
 
+def _has_valid_customer_id(session: Dict[str, Any]) -> bool:
+    cid = str(session.get("customerId") or session.get("userid") or "").strip()
+    return cid.isdigit() and cid != "0"
+
+def _merge_session_tokens(session: Dict, data: Dict) -> None:
+    if not isinstance(data, dict):
+        return
+    inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+    for src in (data, inner):
+        for k in ("token", "tid", "sid"):
+            if src.get(k):
+                session[k] = src[k]
+        for k in ("deviceId", "device_id"):
+            if src.get(k):
+                session["deviceId"] = str(src[k])
+    if data.get("_hdr_token") and not inner.get("token"):
+        session["token"] = data["_hdr_token"]
+    if data.get("_hdr_tid") and not inner.get("tid"):
+        session["tid"] = data["_hdr_tid"]
+    if data.get("_hdr_sid") and not inner.get("sid"):
+        session["sid"] = data["_hdr_sid"]
+    uid = (
+        _fetch_user_id_from_jwt(str(session.get("tid") or ""))
+        or inner.get("customer_id")
+        or inner.get("customerId")
+        or inner.get("user_id")
+        or data.get("customer_id")
+        or data.get("customerId")
+    )
+    if uid and str(uid).strip() not in ("", "0", "None", "null"):
+        session["userid"] = session["customerId"] = str(uid).strip()
+
 def _extract_ts_ms(value: Any) -> int:
     if value is None or value == "" or isinstance(value, bool):
         return 0
@@ -739,24 +772,22 @@ def canonical_session(session: Dict) -> Dict[str, str]:
 def session_json_text(session: Dict) -> str:
     return json.dumps(canonical_session(session), indent=2, ensure_ascii=False)
 
-def _next_proxy() -> Optional[str]:
-    global _proxy_i
-    pinned = _proxy_ctx.get()
-    if pinned:
-        return pinned
-    pool = _proxy_pool_ctx.get() or PROXY_LIST
-    if not pool:
-        return None
-    p = pool[_proxy_i % len(pool)]
-    _proxy_i += 1
-    return _normalize_proxy(p)
-
 async def _http_json(method, url, *, headers=None, params=None, json_body=None, timeout=20, use_proxy=True) -> Tuple[int, Dict]:
+    global _proxy_i
     last_status, last_data = 0, {}
-    pool = _proxy_pool_ctx.get() or PROXY_LIST
-    attempts = 2 if _proxy_ctx.get() else (max(3, min(5, len(pool) or 1)) if use_proxy and pool else 2)
+    raw_pool = list(_proxy_pool_ctx.get() or PROXY_LIST)
+    pool = [p for p in raw_pool if _normalize_proxy(p) not in _BAD_PROXIES] or raw_pool
+    attempts = max(3, min(6, len(pool) + 1)) if use_proxy and pool else 2
+
     for attempt in range(attempts):
-        proxy = _next_proxy() if use_proxy else None
+        pinned = _proxy_ctx.get()
+        proxy = None
+        if use_proxy:
+            if attempt == 0 and pinned and _normalize_proxy(pinned) not in _BAD_PROXIES:
+                proxy = _normalize_proxy(pinned)
+            elif pool:
+                proxy = _normalize_proxy(pool[_proxy_i % len(pool)])
+                _proxy_i += 1
         try:
             jar = _jar_ctx.get()
             if jar is None:
@@ -771,11 +802,15 @@ async def _http_json(method, url, *, headers=None, params=None, json_body=None, 
                     headers=headers or {},
                     params=params,
                     json=json_body,
-                    timeout=aiohttp.ClientTimeout(total=min(timeout, 18), sock_connect=8, sock_read=12),
+                    timeout=aiohttp.ClientTimeout(total=min(timeout, 18), sock_connect=6, sock_read=10),
                 )
                 if proxy:
                     kw["proxy"] = proxy
                 async with http.request(method, url, **kw) as resp:
+                    if resp.status == 407 and proxy:
+                        _BAD_PROXIES.add(proxy)
+                        last_status, last_data = 407, {"statusMessage": "Proxy Authentication Required"}
+                        continue
                     raw = await resp.read()
                     try:
                         data = json.loads(raw.decode("utf-8", errors="ignore")) if raw else {}
@@ -783,21 +818,53 @@ async def _http_json(method, url, *, headers=None, params=None, json_body=None, 
                         data = {}
                     if not isinstance(data, dict):
                         data = {"_raw": str(data)[:200]}
-                    if resp.status in (403, 429, 502, 503, 520, 521, 522, 524) and attempt + 1 < attempts and not _proxy_ctx.get():
-                        await asyncio.sleep(0.6 + 0.3 * attempt)
+
+                    # Response header token extraction (from core/helpers.py)
+                    ht = (
+                        resp.headers.get("token")
+                        or resp.headers.get("Token")
+                        or resp.headers.get("x-swiggy-auth")
+                        or ""
+                    )
+                    if not ht:
+                        for _hk, hv in resp.headers.items():
+                            if isinstance(hv, str) and "eyJ" in hv:
+                                ht = hv[hv.find("eyJ"):].split(";")[0].strip()
+                                break
+                    if ht:
+                        data["_hdr_token"] = ht
+                    if resp.headers.get("tid") or resp.headers.get("Tid"):
+                        data["_hdr_tid"] = resp.headers.get("tid") or resp.headers.get("Tid")
+                    if resp.headers.get("sid") or resp.headers.get("Sid"):
+                        data["_hdr_sid"] = resp.headers.get("sid") or resp.headers.get("Sid")
+
+                    if resp.status in (403, 407, 429, 502, 503, 520, 521, 522, 524) and attempt + 1 < attempts:
+                        if proxy and resp.status in (407, 502, 503):
+                            _BAD_PROXIES.add(proxy)
+                        await asyncio.sleep(0.4 + 0.2 * attempt)
                         continue
                     return resp.status, data
+        except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError, asyncio.TimeoutError, OSError) as e:
+            if proxy:
+                _BAD_PROXIES.add(proxy)
+            last_status, last_data = 0, {"statusMessage": f"Connection timeout: {type(e).__name__}"}
+            await asyncio.sleep(0.3)
         except Exception as e:
-            last_status, last_data = 0, {"error": str(e)}
-            await asyncio.sleep(0.4 + 0.2 * attempt)
+            last_status, last_data = 0, {"statusMessage": str(e)}
+            await asyncio.sleep(0.3)
     return last_status, last_data
 
 async def _http_raw(method, url, *, headers=None, params=None, json_body=None, timeout=30, use_proxy=True) -> Tuple[int, Any]:
+    global _proxy_i
     last_status, last_data = 0, None
-    pool = _proxy_pool_ctx.get() or PROXY_LIST
-    attempts = max(3, min(6, len(pool) or 1)) if use_proxy and pool else 2
+    raw_pool = list(_proxy_pool_ctx.get() or PROXY_LIST)
+    pool = [p for p in raw_pool if _normalize_proxy(p) not in _BAD_PROXIES] or raw_pool
+    attempts = max(3, min(6, len(pool) + 1)) if use_proxy and pool else 2
+
     for attempt in range(attempts):
-        proxy = _next_proxy() if use_proxy else None
+        proxy = _normalize_proxy(pool[_proxy_i % len(pool)]) if (use_proxy and pool) else None
+        if proxy:
+            _proxy_i += 1
         try:
             async with aiohttp.ClientSession(
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
@@ -808,11 +875,14 @@ async def _http_raw(method, url, *, headers=None, params=None, json_body=None, t
                     headers=headers or {"User-Agent": "Mozilla/5.0"},
                     params=params,
                     json=json_body,
-                    timeout=aiohttp.ClientTimeout(total=min(timeout, 18), sock_connect=8, sock_read=12),
+                    timeout=aiohttp.ClientTimeout(total=min(timeout, 18), sock_connect=6, sock_read=10),
                 )
                 if proxy:
                     kw["proxy"] = proxy
                 async with http.request(method, url, **kw) as resp:
+                    if resp.status == 407 and proxy:
+                        _BAD_PROXIES.add(proxy)
+                        continue
                     if resp.status == 423:
                         return 423, None
                     raw = await resp.read()
@@ -821,9 +891,15 @@ async def _http_raw(method, url, *, headers=None, params=None, json_body=None, t
                     except Exception:
                         data = None
                     if resp.status in (403, 429, 502, 503) and attempt + 1 < attempts:
-                        await asyncio.sleep(0.5)
+                        if proxy and resp.status in (502, 503):
+                            _BAD_PROXIES.add(proxy)
+                        await asyncio.sleep(0.4)
                         continue
                     return resp.status, data
+        except (aiohttp.ClientProxyConnectionError, aiohttp.ClientHttpProxyError, asyncio.TimeoutError, OSError):
+            if proxy:
+                _BAD_PROXIES.add(proxy)
+            await asyncio.sleep(0.3)
         except Exception:
             await asyncio.sleep(0.3)
     return last_status, last_data
@@ -926,8 +1002,8 @@ async def request_otp(phone: str) -> Dict:
     headers = _build_dynamic_headers(dev_id)
     status, data = await _http_json("GET", f"{PROFILE_BASE_URL}/api/v3/app/sms_otp", headers=headers, params={"mobile": phone}, timeout=15)
     if status == 200 and data.get("statusCode") == 0:
-        tid = data.get("tid")
-        sid = data.get("sid") or (_decode_token_payload(tid).get("sid") if tid else None)
+        tid = data.get("tid") or data.get("_hdr_tid")
+        sid = data.get("sid") or data.get("_hdr_sid") or (_decode_token_payload(tid).get("sid") if tid else None)
         return {"ok": True, "tid": tid, "sid": sid, "deviceId": str(data.get("deviceId") or dev_id), "phone": phone, "headers": headers}
     return {"ok": False, "msg": data.get("statusMessage") or data.get("error") or f"HTTP {status}"}
 
@@ -947,13 +1023,8 @@ async def complete_signup_if_needed(session: Dict, pending: Dict, phone: str, na
         status, data = await _http_json("POST", url, headers=headers, json_body=payload, timeout=15)
         if status != 200 or not isinstance(data, dict):
             continue
-        inner = data.get("data") if isinstance(data.get("data"), dict) else {}
-        for k in ("token", "tid", "sid"):
-            if inner.get(k) or data.get(k):
-                session[k] = inner.get(k) or data.get(k)
-        uid = _fetch_user_id_from_jwt(str(session.get("tid") or "")) or inner.get("customer_id") or inner.get("customerId")
-        if uid and str(uid).strip() not in ("", "0", "None", "null"):
-            session["userid"] = session["customerId"] = str(uid).strip()
+        _merge_session_tokens(session, data)
+        if _has_valid_customer_id(session):
             return
 
 async def verify_otp(pending: Dict, otp: str, *, name: Optional[str] = None) -> Dict:
@@ -976,21 +1047,14 @@ async def verify_otp(pending: Dict, otp: str, *, name: Optional[str] = None) -> 
     if status != 200 or data.get("statusCode") != 0:
         return {"ok": False, "msg": data.get("statusMessage", f"Verification failed (HTTP {status})")}
     session: Dict[str, Any] = {}
-    inner = data.get("data") if isinstance(data.get("data"), dict) else {}
-    for k in ("token", "tid", "sid"):
-        if inner.get(k) or data.get(k):
-            session[k] = inner.get(k) or data.get(k)
-    session["deviceId"] = str(data.get("deviceId") or inner.get("deviceId") or dev_id)
+    _merge_session_tokens(session, data)
+    session["deviceId"] = str(data.get("deviceId") or (data.get("data") or {}).get("deviceId") or dev_id)
     session["mobile"] = session["phone"] = phone_num
     session["name"] = ""
     bind_session_device(session, pending)
-    uid = _fetch_user_id_from_jwt(str(session.get("tid") or "")) or inner.get("customer_id") or inner.get("customerId")
-    if uid and str(uid).strip() not in ("", "0", "None", "null"):
-        session["userid"] = session["customerId"] = str(uid).strip()
-    else:
+    if not _has_valid_customer_id(session):
         await complete_signup_if_needed(session, pending, phone_num, name=name)
-    if not session.get("token") and session.get("tid"):
-        session["token"] = session["tid"]
+    _ensure_token(session)
     return {"ok": True, "session": session}
 
 def _auth_headers(session: Dict) -> Dict[str, str]:
@@ -1020,11 +1084,13 @@ def _sc(data: Dict) -> int:
 
 async def request_delete_otp(session: Dict) -> Dict:
     status, data = await _http_json("GET", f"{PROFILE_BASE_URL}/api/v1/delete/user_check", headers=_auth_headers(session), timeout=22)
+    _merge_session_tokens(session, data)
     sc = _sc(data)
     return {"ok": status == 200 and sc == 28, "statusCode": sc, "msg": data.get("statusMessage") or f"HTTP {status}"}
 
 async def confirm_delete(session: Dict, otp: str) -> Dict:
     status, data = await _http_json("POST", f"{PROFILE_BASE_URL}/api/v1/delete/user", headers=_auth_headers(session), json_body={"otp": str(otp)}, timeout=22)
+    _merge_session_tokens(session, data)
     sc = _sc(data)
     return {"ok": status == 200 and sc == 33, "statusCode": sc, "msg": data.get("statusMessage") or f"HTTP {status}"}
 
@@ -1043,13 +1109,7 @@ async def signup_account(phone: str, name: str, session: Dict) -> Dict:
     sc = _sc(data)
     msg = str(data.get("statusMessage", "")).lower()
     if sc == 0:
-        inner = data.get("data") if isinstance(data.get("data"), dict) else {}
-        for k in ("token", "tid", "sid"):
-            if inner.get(k) or data.get(k):
-                session[k] = inner.get(k) or data.get(k)
-        uid = _fetch_user_id_from_jwt(str(session.get("tid") or "")) or inner.get("customer_id") or inner.get("customerId")
-        if uid and str(uid).strip() not in ("", "0", "None", "null"):
-            session["userid"] = session["customerId"] = str(uid).strip()
+        _merge_session_tokens(session, data)
         return {"ok": True}
     if sc == 3 or "already exist" in msg:
         return {"ok": False, "msg": "ALREADY_EXIST"}
@@ -1065,6 +1125,24 @@ def _ensure_token(session: Dict) -> Dict:
         if sid_jwt:
             session["sid"] = str(sid_jwt)
     session.setdefault("name", "")
+    return session
+
+async def _relogin_after_signup(phone: str, fb_url: str, client_id: str, prev_otps: Set[str], session: Dict[str, Any]) -> Dict[str, Any]:
+    if _has_valid_customer_id(session):
+        return session
+    await asyncio.sleep(4.0)
+    sdata = await request_otp(phone)
+    if not sdata.get("ok"):
+        return session
+    otp = await fetch_otp_from_firebase(fb_url, client_id, int(time.time() * 1000), SMS_WAIT_TIMEOUT, prev_otps)
+    if not otp:
+        return session
+    v = await verify_otp(sdata, otp, name=SIGNUP_NAME)
+    if v.get("ok") and isinstance(v.get("session"), dict):
+        fresh = _ensure_token(v["session"])
+        if _has_valid_customer_id(fresh):
+            fresh["_fb"] = fb_url
+            return fresh
     return session
 
 # ─── TELEGRAM SEND & PROGRESS ───
@@ -1262,20 +1340,29 @@ async def signup_one(uid: int, fb_url: str, client_id: str, phone: str, panel_id
         session = v["session"]
         session["_fb"] = fb_url
         s = await signup_account(phone, SIGNUP_NAME, session)
+        prev_otps: Set[str] = {otp}
         if not s.get("ok") and s.get("msg") == "ALREADY_EXIST":
             d = await request_delete_otp(session)
             if d.get("ok"):
-                del_otp = await fetch_otp_from_firebase(fb_url, client_id, int(time.time() * 1000), SMS_WAIT_TIMEOUT, {otp})
-                if del_otp and (await confirm_delete(session, del_otp)).get("ok"):
-                    s = await signup_account(phone, SIGNUP_NAME, session)
+                del_otp = await fetch_otp_from_firebase(fb_url, client_id, int(time.time() * 1000), SMS_WAIT_TIMEOUT, prev_otps)
+                if del_otp:
+                    prev_otps.add(del_otp)
+                    if (await confirm_delete(session, del_otp)).get("ok"):
+                        s = await signup_account(phone, SIGNUP_NAME, session)
         if not s.get("ok"):
             result["reason"] = f"signup_api_fail: {str(s.get('msg'))[:100]}"
             if session.get("token"):
-                _ensure_token(session)
-                result["status"] = "partial"
-                result["session"] = session
+                session = _ensure_token(session)
+                session = await _relogin_after_signup(phone, fb_url, client_id, prev_otps, session)
+                if _has_valid_customer_id(session):
+                    result["status"] = "partial"
+                    result["session"] = session
             return result
-        _ensure_token(session)
+        session = _ensure_token(session)
+        session = await _relogin_after_signup(phone, fb_url, client_id, prev_otps, session)
+        if not _has_valid_customer_id(session):
+            result["reason"] = "invalid_customer_id_0"
+            return result
         result["status"] = "success"
         result["session"] = session
         return result
@@ -1361,10 +1448,10 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
         if sr.get("status") in ("success", "partial"):
             counts["signed_up"] += 1
             sess = _ensure_token(sr.get("session") or {})
-            signup_lines.append(f"• `{ph}` — ✅ {sr.get('status')}")
             canon = canonical_session(sess)
             if not canon["mobile"]:
                 canon["mobile"] = ph
+            signup_lines.append(f"• `{ph}` — ✅ {sr.get('status')}")
             usess[canon["mobile"]] = canon
             await _push_json(bot, uid, chat_id, canon["mobile"], json.dumps(canon, indent=2, ensure_ascii=False))
             if canon["mobile"]:
@@ -1379,6 +1466,7 @@ async def run_batch(app: Application, uid: int, chat_id: int, start_panel: int =
     if not chat_id:
         user_batch_running[uid] = False
         return
+    _BAD_PROXIES.clear()
     user_batch_stop[uid] = False
     snap = {"checked": 0, "deleted": 0, "signed_up": 0, "failed": 0, "stale": 0}
     user_batch_snapshots[uid] = snap
@@ -1722,7 +1810,11 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if context.user_data.get("awaiting_proxy_add"):
         context.user_data.pop("awaiting_proxy_add", None)
-        added = [u_proxy_add(uid, l)[1] for l in txt.splitlines() if u_proxy_add(uid, l)[0]]
+        added = []
+        for l in txt.splitlines():
+            ok, res_px = u_proxy_add(uid, l)
+            if ok:
+                added.append(res_px)
         await update.message.reply_text(f"✅ Added *{len(added)}* proxy(ies). Total: *{len(u_proxy_list(uid))}*", parse_mode="Markdown", reply_markup=main_keyboard(uid))
         return
 
@@ -1918,7 +2010,7 @@ def main():
     app.add_handler(CallbackQueryHandler(fb_del_callback, pattern=r"^fb_del"))
     app.add_handler(CallbackQueryHandler(proxy_callback, pattern=r"^px:"))
     app.add_handler(CallbackQueryHandler(admin_callback, pattern=r"^adm:"))
-    log.info(f"🌐 v5.2 (no schedule, no auto-lock) ready · admins={sorted(ADMIN_IDS)} · name={SIGNUP_NAME}")
+    log.info(f"🌐 v5.2 fixed ready · admins={sorted(ADMIN_IDS)} · name={SIGNUP_NAME}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
