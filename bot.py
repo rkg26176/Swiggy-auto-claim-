@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Swiggy Auto Bot v5.2 — Single-File Edition (No Schedule + No 3h Auto-Lock + Isolated Storage + Admin/Broadcast + Full Logs)."""
+"""Swiggy Auto Bot v5.2 — Single-File Edition (Fixed JSON Format + Isolated Storage + Admin/Broadcast)."""
 from __future__ import annotations
 
 import asyncio
@@ -174,12 +174,6 @@ def load_admins() -> None:
         except Exception as e:
             log.warning(f"load admins: {e}")
 
-def save_admins() -> None:
-    try:
-        _atomic_json_dump(ADMINS_FILE, sorted(ADMIN_IDS | DEFAULT_ADMIN_IDS))
-    except Exception as e:
-        log.warning(f"save admins: {e}")
-
 def load_limit_hits() -> None:
     global limit_hits
     if os.path.isfile(LIMIT_HITS_FILE):
@@ -324,7 +318,7 @@ def u_mark_done_phone(uid: int, phone: str) -> None:
         pass
 
 def u_store_session_txt(uid: int, phone: str, txt: str) -> str:
-    path = os.path.join(_uid_ready_dir(uid), f"{phone}.txt")
+    path = os.path.join(_uid_ready_dir(uid), f"{phone}_{int(time.time() * 1000)}.txt")
     with open(path, "w", encoding="utf-8") as f:
         f.write(phone + "\n" + txt.strip() + "\n")
     u_mark_done_phone(uid, phone)
@@ -709,32 +703,41 @@ def bind_session_device(session: Dict[str, Any], pending: Optional[Dict[str, Any
     return session
 
 def canonical_session(session: Dict) -> Dict[str, str]:
+    """Exact target schema for both Auto and Manual outputs."""
     if not isinstance(session, dict):
         session = {}
-    tid = str(session.get("tid") or session.get("token") or "")
-    token = str(session.get("token") or session.get("tid") or "")
+    tid = str(session.get("tid") or session.get("token") or "").strip()
+    token = str(session.get("token") or session.get("tid") or "").strip()
+    sid = str(session.get("sid") or "").strip()
+    if not sid and tid:
+        sid = str(_decode_token_payload(tid).get("sid") or "").strip()
     cid = (
         session.get("customerId")
         or session.get("userid")
         or session.get("user_id")
         or session.get("customer_id")
         or _fetch_user_id_from_jwt(tid)
+        or _fetch_user_id_from_jwt(token)
         or ""
     )
     cid_s = str(cid).strip()
     if cid_s in ("0", "None", "null"):
         cid_s = ""
+    mobile = str(session.get("mobile") or session.get("phone") or "").strip()
+    name = str(session.get("name") or "").strip()
+    device_id = str(session.get("deviceId") or session.get("device_id") or "").strip()
     return {
-        "customerId": cid_s,
-        "deviceId": str(session.get("deviceId") or session.get("device_id") or "").strip(),
-        "mobile": str(session.get("mobile") or session.get("phone") or "").strip(),
-        "sid": str(session.get("sid") or "").strip(),
-        "tid": tid,
+        "mobile": mobile,
+        "name": name,
         "token": token,
+        "sid": sid,
+        "tid": tid,
+        "deviceId": device_id,
+        "customerId": cid_s,
     }
 
 def session_json_text(session: Dict) -> str:
-    return json.dumps(canonical_session(session), indent=4, ensure_ascii=False)
+    return json.dumps(canonical_session(session), indent=2, ensure_ascii=False)
 
 def _next_proxy() -> Optional[str]:
     global _proxy_i
@@ -979,6 +982,7 @@ async def verify_otp(pending: Dict, otp: str, *, name: Optional[str] = None) -> 
             session[k] = inner.get(k) or data.get(k)
     session["deviceId"] = str(data.get("deviceId") or inner.get("deviceId") or dev_id)
     session["mobile"] = session["phone"] = phone_num
+    session["name"] = ""
     bind_session_device(session, pending)
     uid = _fetch_user_id_from_jwt(str(session.get("tid") or "")) or inner.get("customer_id") or inner.get("customerId")
     if uid and str(uid).strip() not in ("", "0", "None", "null"):
@@ -1039,6 +1043,13 @@ async def signup_account(phone: str, name: str, session: Dict) -> Dict:
     sc = _sc(data)
     msg = str(data.get("statusMessage", "")).lower()
     if sc == 0:
+        inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+        for k in ("token", "tid", "sid"):
+            if inner.get(k) or data.get(k):
+                session[k] = inner.get(k) or data.get(k)
+        uid = _fetch_user_id_from_jwt(str(session.get("tid") or "")) or inner.get("customer_id") or inner.get("customerId")
+        if uid and str(uid).strip() not in ("", "0", "None", "null"):
+            session["userid"] = session["customerId"] = str(uid).strip()
         return {"ok": True}
     if sc == 3 or "already exist" in msg:
         return {"ok": False, "msg": "ALREADY_EXIST"}
@@ -1049,6 +1060,11 @@ def _ensure_token(session: Dict) -> Dict:
         session["token"] = session["tid"]
     if not session.get("tid") and session.get("token"):
         session["tid"] = session["token"]
+    if not session.get("sid") and session.get("tid"):
+        sid_jwt = _decode_token_payload(str(session.get("tid") or "")).get("sid")
+        if sid_jwt:
+            session["sid"] = str(sid_jwt)
+    session.setdefault("name", "")
     return session
 
 # ─── TELEGRAM SEND & PROGRESS ───
@@ -1344,13 +1360,13 @@ async def process_panel(uid: int, fb_url: str, panel_idx: int, total_panels: int
         ph = sr.get("mobile", "?")
         if sr.get("status") in ("success", "partial"):
             counts["signed_up"] += 1
-            sess = sr.get("session") or {}
+            sess = _ensure_token(sr.get("session") or {})
             signup_lines.append(f"• `{ph}` — ✅ {sr.get('status')}")
             canon = canonical_session(sess)
             if not canon["mobile"]:
                 canon["mobile"] = ph
             usess[canon["mobile"]] = canon
-            await _push_json(bot, uid, chat_id, canon["mobile"], session_json_text(canon))
+            await _push_json(bot, uid, chat_id, canon["mobile"], json.dumps(canon, indent=2, ensure_ascii=False))
             if canon["mobile"]:
                 clear_limit_hit(canon["mobile"])
         else:
@@ -1778,9 +1794,13 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"❌ Verify fail: {res.get('msg')}")
                 return
             session = _ensure_token(res["session"])
-            txt_json = session_json_text(session)
-            await _push_json(context.bot, uid, chat_id, phone, txt_json)
-            await update.message.reply_text(f"🎉 Logged in `{phone}`\n```json\n{txt_json}\n```", parse_mode="Markdown")
+            canon = canonical_session(session)
+            if not canon["mobile"]:
+                canon["mobile"] = phone
+            user_active_sessions.setdefault(uid, {})[canon["mobile"]] = canon
+            txt_json = json.dumps(canon, indent=2, ensure_ascii=False)
+            await _push_json(context.bot, uid, chat_id, canon["mobile"], txt_json)
+            await update.message.reply_text(f"🎉 Logged in `{canon['mobile']}`\n```json\n{txt_json}\n```", parse_mode="Markdown")
             return
 
     await update.message.reply_text("🤷 Use keyboard buttons.", reply_markup=main_keyboard(uid))
